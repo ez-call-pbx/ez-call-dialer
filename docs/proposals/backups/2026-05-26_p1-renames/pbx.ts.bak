@@ -1,0 +1,216 @@
+import { ApiService, withPresentation } from "./base";
+import type { Department, Extension, PbxDashboard } from "@/types/pbx";
+import type { ApiListResponse } from "@/types/common";
+import {
+  flattenTimeseries,
+  adaptModuleDashboard,
+  type NestedStats,
+} from "@/lib/dashboard-shape";
+
+class PbxApiService extends ApiService {
+  // Departments
+  async listDepartments(params: string) {
+    const fullPath = `/pbx/departments/?${params}`;
+    return withPresentation<ApiListResponse<Department>>(
+      () => this.get<ApiListResponse<Department>>(fullPath),
+      fullPath,
+      "get",
+    );
+  }
+  async getDepartment(id: string) {
+    return withPresentation<Department>(
+      () => this.get<Department>(`/pbx/departments/${id}`),
+      `/pbx/departments/${id}`,
+      "get",
+    );
+  }
+  async createDepartment(data: object) {
+    return withPresentation<Department>(
+      () => this.post<Department>("/pbx/departments/", data),
+      "/pbx/departments/",
+      "post",
+      data,
+    );
+  }
+  async updateDepartment(id: string, data: object) {
+    return withPresentation<Department>(
+      () => this.put<Department>(`/pbx/departments/${id}`, data),
+      `/pbx/departments/${id}`,
+      "put",
+      data,
+    );
+  }
+  async deleteDepartment(id: string) {
+    return withPresentation<void>(
+      () => this.delete<void>(`/pbx/departments/${id}`),
+      `/pbx/departments/${id}`,
+      "delete",
+    );
+  }
+  async listDepartmentsFlat() {
+    // Backend devolve já no formato de option (`{value, label}`), não Department.
+    // Endpoint /list não é interceptado pelo modo apresentação (handler específico pendente).
+    return this.get<Array<{ value: number; label: string }>>(
+      "/pbx/departments/list",
+    );
+  }
+
+  // Extensions
+  async listExtensions(params: string) {
+    const fullPath = `/pbx/extensions/?${params}`;
+    return withPresentation<ApiListResponse<Extension>>(
+      () => this.get<ApiListResponse<Extension>>(fullPath),
+      fullPath,
+      "get",
+    );
+  }
+  async getExtension(ext: string) {
+    return withPresentation<Extension>(
+      () => this.get<Extension>(`/pbx/extensions/${ext}`),
+      `/pbx/extensions/${ext}`,
+      "get",
+    );
+  }
+  async createExtension(data: object) {
+    return withPresentation<Extension>(
+      () => this.post<Extension>("/pbx/extensions/", data),
+      "/pbx/extensions/",
+      "post",
+      data,
+    );
+  }
+  async updateExtension(ext: string, data: object) {
+    return withPresentation<Extension>(
+      () => this.put<Extension>(`/pbx/extensions/${ext}`, data),
+      `/pbx/extensions/${ext}`,
+      "put",
+      data,
+    );
+  }
+  async deleteExtension(ext: string) {
+    return withPresentation<void>(
+      () => this.delete<void>(`/pbx/extensions/${ext}`),
+      `/pbx/extensions/${ext}`,
+      "delete",
+    );
+  }
+
+  // Reports
+  async getAnalytic(params: string) {
+    const fullPath = `/pbx/reports/historic/analytic/?${params}`;
+    return withPresentation<unknown>(
+      () => this.get<unknown>(fullPath),
+      fullPath,
+      "get",
+    );
+  }
+  async getSynthetic(params: string) {
+    const fullPath = `/pbx/reports/historic/synthetic/?${params}`;
+    return withPresentation<unknown>(
+      () => this.get<unknown>(fullPath),
+      fullPath,
+      "get",
+    );
+  }
+
+  /**
+   * Dashboard PBX — shape **legado** (`PbxDashboard`).
+   *
+   * Mantido para compatibilidade com `views/Pbx.tsx` enquanto migra para
+   * `getDashboardCanonical()`. Backend devolve mapa Redis-nested 3-níveis
+   * (`calls_by_extension`); convertemos via `flattenTimeseries`.
+   *
+   * Ver docs/BACKEND_ALIGNMENT_TODO.md §4 e §11.
+   */
+  async getDashboard() {
+    const raw = await this.fetchPbxRaw();
+    if (raw.error || !raw.data) return { error: raw.error, data: undefined };
+
+    const legacy = raw.data;
+    const departmentsOverview = Object.values(legacy.ramaisAtivos ?? {}).map(
+      (d) => ({ name: d.name, extensions: d.count }),
+    );
+
+    const series = flattenTimeseries(legacy.calls_by_extension ?? {});
+    const callsToday = series.reduce((sum, p) => sum + p.total, 0);
+
+    const adapted: PbxDashboard = {
+      total_extensions: departmentsOverview.reduce(
+        (s, d) => s + d.extensions,
+        0,
+      ),
+      active_extensions: departmentsOverview.reduce(
+        (s, d) => s + d.extensions,
+        0,
+      ),
+      total_departments: departmentsOverview.length,
+      calls_today: callsToday,
+      calls_chart: series.map((p) => ({
+        hour: p.timestamp,
+        total: p.total,
+        incoming: p.recebidas,
+        outgoing: p.originadas,
+      })),
+      departments_overview: departmentsOverview,
+    };
+
+    return { data: adapted };
+  }
+
+  /**
+   * Dashboard PBX — shape **canônico** (`ModuleDashboard`).
+   *
+   * Pipeline consumido pelos componentes catalogados via
+   * `adaptModuleDashboard()` (centraliza `flattenTimeseries` +
+   * `aggregateById` + `toDonutSummary`).
+   *
+   * Janela: 24h rolling em buckets de 10min (definida por `ez-call-stats`
+   * que escreve no Redis). Backend não envia comparativo período-anterior
+   * — KpiCard renderiza só valor + label, sem delta.
+   *
+   * Anexa `extensions` (`{[deptId]: count}`) para a view exibir como
+   * sub-métrica nos cards de departamento ("X ramais").
+   */
+  async getDashboardCanonical() {
+    const raw = await this.fetchPbxRaw();
+    if (raw.error || !raw.data) return { error: raw.error, data: undefined };
+
+    const legacy = raw.data;
+    const dashboard = adaptModuleDashboard({
+      calls: legacy.calls_by_extension ?? {},
+      entities: legacy.ramaisAtivos ?? {},
+      graph: legacy.ramaisAtivosGraph,
+    });
+
+    const extensionCounts = Object.fromEntries(
+      Object.entries(legacy.ramaisAtivos ?? {}).map(([id, d]) => [id, d.count]),
+    );
+
+    return {
+      data: {
+        dashboard,
+        extensionCounts,
+      },
+    };
+  }
+
+  /**
+   * Busca cru — dashboards são interceptados por
+   * `@/lib/presentation/handlers/dashboards` quando o modo apresentação está ativo.
+   */
+  private async fetchPbxRaw() {
+    type RawShape = {
+      calls_by_extension?: NestedStats;
+      ramaisAtivos?: Record<string, { name: string; count: number }>;
+      ramaisAtivosGraph?: { series: number[]; labels: string[] };
+    };
+
+    return withPresentation<RawShape>(
+      () => this.get<RawShape>("/dashboards/pbx/"),
+      "/dashboards/pbx/",
+      "get",
+    );
+  }
+}
+
+export const pbxApi = new PbxApiService();

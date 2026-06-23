@@ -1,0 +1,182 @@
+/**
+ * Presentation Mode — Datasets registry
+ *
+ * Contrato central entre client e factories.
+ * Adicionar uma entidade nova = adicionar uma entrada aqui +
+ * factory em factories/ + chamada withPresentation no *Api.ts.
+ *
+ * @module lib/presentation/datasets
+ */
+
+import type { FilterOperator, QuerySpec } from "../query";
+import type { PhoneContact } from "@/types/phone-list";
+import type { SystemUser } from "@/types/user";
+import type { Department, Extension } from "@/types/pbx";
+import type { Project, Pause, Agent } from "@/types/call-center";
+import type { Queue, SlaReport } from "@/types/queues";
+import type { CallRecord } from "@/types/call-records";
+
+export type DatasetSpec<T = unknown> = QuerySpec<T> & {
+  key: string;
+  /** Path da API route que serve o seed (ex: "/api/mock/team") */
+  factoryEndpoint: string;
+  /** Campo usado como id na entidade (default: "id") */
+  idField: keyof T | string;
+  /** Path do *Api.ts que aciona este dataset (ex: "/team", "/contact-organization") */
+  apiPaths: string[];
+};
+
+ 
+export const datasets: Record<string, DatasetSpec<any>> = {
+  "phone-list": {
+    key: "phone-list",
+    factoryEndpoint: "/api/mock/phone-list",
+    idField: "id",
+    apiPaths: ["/phone-list"],
+    searchable: ["name", "extension", "phone", "email", "department"],
+    filterable: {
+      active: "eq",
+      department: "eq",
+    },
+    defaultSort: { by: "name", dir: "asc" },
+  } as DatasetSpec<PhoneContact>,
+  "system-users": {
+    key: "system-users",
+    factoryEndpoint: "/api/mock/system-users",
+    idField: "id",
+    apiPaths: ["/users/"],   // WITH trailing slash to distinguish from Team's /users
+    searchable: ["name", "email", "username"],
+    filterable: {
+      role: "eq",
+      active: "eq",
+    },
+    defaultSort: { by: "name", dir: "asc" },
+  } as DatasetSpec<SystemUser>,
+  "pbx-departments": {
+    key: "pbx-departments",
+    factoryEndpoint: "/api/mock/pbx-departments",
+    idField: "id",
+    apiPaths: ["/pbx/departments"],
+    searchable: ["name"],
+    filterable: {
+      active: "eq",
+    },
+    defaultSort: { by: "name", dir: "asc" },
+  } as DatasetSpec<Department>,
+  "pbx-extensions": {
+    key: "pbx-extensions",
+    factoryEndpoint: "/api/mock/pbx-extensions",
+    idField: "extension",
+    apiPaths: ["/pbx/extensions"],
+    searchable: ["name", "extension", "account_code"],
+    filterable: {
+      department_id: "eq",
+    },
+    defaultSort: { by: "name", dir: "asc" },
+  } as DatasetSpec<Extension>,
+  "call-center-projects": {
+    key: "call-center-projects",
+    factoryEndpoint: "/api/mock/call-center-projects",
+    idField: "id",
+    apiPaths: ["/callcenter/projects"],
+    searchable: ["name"],
+    filterable: {
+      active: "eq",
+    },
+    defaultSort: { by: "name", dir: "asc" },
+  } as DatasetSpec<Project>,
+  "call-center-pauses": {
+    key: "call-center-pauses",
+    factoryEndpoint: "/api/mock/call-center-pauses",
+    idField: "id",
+    apiPaths: ["/callcenter/pauses"],
+    searchable: ["name", "description"],
+    filterable: {
+      type: "eq",
+      active: "eq",
+    },
+    defaultSort: { by: "name", dir: "asc" },
+  } as DatasetSpec<Pause>,
+  "call-center-agents": {
+    key: "call-center-agents",
+    factoryEndpoint: "/api/mock/call-center-agents",
+    idField: "id",
+    apiPaths: ["/callcenter/agents"],
+    searchable: ["name", "extension", "account_code", "agent_login"],
+    filterable: {
+      project_id: "eq",
+      shift: "eq",
+      active: "eq",
+    },
+    defaultSort: { by: "name", dir: "asc" },
+  } as DatasetSpec<Agent>,
+  queues: {
+    key: "queues",
+    factoryEndpoint: "/api/mock/queues",
+    idField: "extension",
+    apiPaths: ["/queues"],
+    searchable: ["descr"],
+    filterable: { active: "eq" },
+    defaultSort: { by: "descr", dir: "asc" },
+  } as DatasetSpec<Queue>,
+  "queue-sla": {
+    key: "queue-sla",
+    factoryEndpoint: "/api/mock/queue-sla",
+    idField: "queue_id",
+    apiPaths: ["/queues/reports/historic/sla"],
+    searchable: [],
+    filterable: { queue_id: "eq" },
+    defaultSort: { by: "start_date", dir: "desc" },
+  } as DatasetSpec<SlaReport>,
+  "call-records-incoming": {
+    key: "call-records-incoming",
+    factoryEndpoint: "/api/mock/call-records-incoming",
+    idField: "linkedid",
+    apiPaths: ["/call/reports/incoming"],
+    searchable: ["name", "extension", "dst"],
+    filterable: { disposition: "eq" },
+    defaultSort: { by: "calldate", dir: "desc" },
+  } as DatasetSpec<CallRecord>,
+  "call-records-outgoing": {
+    key: "call-records-outgoing",
+    factoryEndpoint: "/api/mock/call-records-outgoing",
+    idField: "linkedid",
+    apiPaths: ["/call/reports/outgoing"],
+    searchable: ["name", "extension", "dst"],
+    filterable: { disposition: "eq" },
+    defaultSort: { by: "calldate", dir: "desc" },
+  } as DatasetSpec<CallRecord>,
+  "call-records-internal": {
+    key: "call-records-internal",
+    factoryEndpoint: "/api/mock/call-records-internal",
+    idField: "linkedid",
+    apiPaths: ["/call/reports/internal"],
+    searchable: ["name", "extension", "dst"],
+    filterable: { disposition: "eq" },
+    defaultSort: { by: "calldate", dir: "desc" },
+  } as DatasetSpec<CallRecord>,
+};
+
+export function datasetForPath(path: string): DatasetSpec<any> | null {
+  // Normaliza: remove query string (`/users?page=2` → `/users`).
+  const cleanPath = path.replace(/\?.*$/, "");
+
+  // Coleta TODOS os matches e escolhe o de prefix mais longo (mais específico).
+  // Sem isso, datasets com prefixes irmãos (`/users` vs `/users/system`) podem
+  // colidir conforme a ordem do registry.
+  let best: { ds: DatasetSpec<any>; len: number } | null = null;
+  for (const ds of Object.values(datasets)) {
+    for (const p of ds.apiPaths) {
+      if (cleanPath === p || cleanPath.startsWith(p + "/")) {
+        if (!best || p.length > best.len) {
+          best = { ds, len: p.length };
+        }
+      }
+    }
+  }
+  return best?.ds ?? null;
+}
+
+// Re-export utilitário: a query engine vive em outro módulo, mas é
+// natural pra consumidores do registry importarem ambos de um único lugar.
+export type { FilterOperator };

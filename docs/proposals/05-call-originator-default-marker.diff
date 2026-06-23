@@ -1,0 +1,89 @@
+## Proposta 05 — `CallOriginatorService.js`: default `DISC_<campaign_id>`
+
+### Contexto
+
+Hoje o `callQueue` usa `TESTE_XXX` como default do marcador (vestígio do PHP).
+Memória [feedback_callerid_marker_in_originate] explica que o 2º termo do
+CallerId do Asterisk vira o `src` no CDR — ou seja, esse marcador é o
+identificador da chamada nos relatórios.
+
+Convenção do v3 BI é `DISC_<campaign_id>`. Mantém compatibilidade com filtros
+existentes (`LIKE 'DISC\_%'`) e dá granularidade por campanha.
+
+### Mudança
+
+Default passa a ser:
+- Se `tracking.campaignId` está presente: `DISC_<campaignId>`
+- Caso contrário: `DISC_MANUAL` (chamadas via HTTP sem campanha associada)
+
+`callerIdMarker` no body continua tendo precedência (override explícito).
+
+### Diff
+
+```diff
+--- a/ez-call-dialer/src/services/CallOriginatorService.js
++++ b/ez-call-dialer/src/services/CallOriginatorService.js
+@@ -82,11 +82,16 @@ class CallOriginatorService {
+    *
+    * @param {object} params
+    * @param {string} params.number - número externo a discar
+    * @param {string} params.queueName - fila destino (ex: "100")
+    * @param {string} [params.dialContext] - contexto que sabe rotear o número (default "EZSOFT")
+-   * @param {string} [params.callerIdMarker] - marcador que vira `src` no CDR (default "TESTE_XXX",
+-   *        igual ao PHP). Use "DISC_<campanha>" para identificar campanhas no relatório.
++   * @param {string} [params.callerIdMarker] - marcador que vira `src` no CDR. Convenção do
++   *        sistema é `DISC_<campaign_id>`. Defaults aplicados (em ordem):
++   *          1. valor explícito do callerIdMarker
++   *          2. `DISC_<tracking.campaignId>` se tracking foi passado
++   *          3. `DISC_MANUAL` (uso ad-hoc via HTTP sem campanha)
++   *        Filtros nos relatórios v3/v2 usam `src LIKE 'DISC\_%'` para detectar
++   *        chamadas do discador.
+    * @param {number} [params.timeoutMs] - timeout do Originate; default 0 (sem limite, igual PHP)
+    * @param {object} [params.tracking] - {campaignId, leadId} se quiser correlacionar com campanha
+    * @returns {Promise<{actionId, response, reason, uniqueid}>}
+    */
+   async callQueue({ number, queueName, dialContext, callerIdMarker, timeoutMs, tracking }) {
+     if (!number) throw badRequest("number é obrigatório");
+     if (!queueName) throw badRequest("queueName é obrigatório");
+
+     const ctx = dialContext || "EZSOFT";
+-    // Espelha EXATAMENTE o PHP: "$toNumber <MARKER>".
++    // CallerId no formato "<number> <MARKER>". Asterisk parseia:
++    //   name = number (aparece na bina do agente)
++    //   number = MARKER (vira `src` no CDR, identificando origem)
++    // Convenção: MARKER = DISC_<campaign_id> ou DISC_MANUAL.
++    const marker = callerIdMarker
++      || (tracking?.campaignId ? `DISC_${tracking.campaignId}` : "DISC_MANUAL");
+-    // → Asterisk parseia: name=$toNumber, number=MARKER. `src` no CDR = MARKER.
+-    const marker = callerIdMarker || "TESTE_XXX";
+     const callerid = `${number} <${marker}>`;
+     const channel = `Local/${number}@${ctx}`;
+```
+
+### Validação
+
+Após aplicar + propostas 01-04:
+
+```bash
+# Disparar uma chamada de teste com tracking
+curl -X POST http://localhost:3030/call/queue \
+  -d '{"number":"34999991234","queueName":"100","tracking":{"campaignId":"VENDAS_001"}}'
+
+# Esperado no log: callQueue: Local/34999991234@EZSOFT → queue=100 (marker=DISC_VENDAS_001)
+# No CDR: src = 'DISC_VENDAS_001'
+# No relatório AnsweredInQueueCall: aparece (filtro inclui src LIKE 'DISC\\_%')
+# No relatório OutgoingCall: NÃO aparece (filtro exclui linkedid do dialer)
+```
+
+### Risco
+
+- **Mínimo**. Mudança apenas no default — chamadas com `callerIdMarker` explícito
+  continuam funcionando como antes.
+- Memória [feedback_callerid_marker_in_originate] descreve o gotcha do CallerId
+  do Asterisk — vale releitura antes de aplicar.
+
+### Dependências
+
+- **Independente de outras propostas**. Pode aplicar sozinho.
+- **Mas só faz sentido junto com Proposta 01** (sem trigger ajustada, chamadas
+  `DISC_*` nem chegam em `cdr_logs`).

@@ -1,0 +1,98 @@
+/**
+ * Special handler — Reports
+ *
+ * Em modo apresentação, endpoints de relatórios devolvem dados agregados
+ * a partir dos datasets primários (factories de reports). Aplica paginação
+ * dos query params para que `useGenericData` no front receba envelope
+ * compatível.
+ *
+ * Os 6 relatórios suportados:
+ *   /pbx/reports/historic/analytic   → pbx-analytic-report  (40 ramais)
+ *   /pbx/reports/historic/synthetic  → pbx-synthetic-report (7 dias)
+ *   /callcenter/reports/historic/analytic  → cc-analytic-report   (20 operadores)
+ *   /callcenter/reports/historic/synthetic → cc-synthetic-report  (7 dias)
+ *   /callcenter/reports/pauses             → cc-pauses-report     (~50 eventos)
+ *   /callcenter/reports/unlocks            → cc-unlocks-report    (~25 eventos)
+ *
+ * @module lib/presentation/handlers/reports
+ */
+
+import type { ApiResponse } from "@/lib/api/base";
+import { factoryFor } from "../factories";
+import { applyQuery, type QueryParams } from "../query";
+
+/** path → key da factory + spec de query (campos pesquisáveis/sortáveis). */
+const REPORT_MAP: Record<
+  string,
+  {
+    factoryKey: string;
+    searchable: string[];
+  }
+> = {
+  "/pbx/reports/historic/analytic": {
+    factoryKey: "pbx-analytic-report",
+    searchable: ["extension", "name"],
+  },
+  "/pbx/reports/historic/synthetic": {
+    factoryKey: "pbx-synthetic-report",
+    searchable: ["date"],
+  },
+  "/callcenter/reports/historic/analytic": {
+    factoryKey: "cc-analytic-report",
+    searchable: ["extension", "name", "project_name"],
+  },
+  "/callcenter/reports/historic/synthetic": {
+    factoryKey: "cc-synthetic-report",
+    searchable: ["date"],
+  },
+  "/callcenter/reports/pauses": {
+    factoryKey: "cc-pauses-report",
+    searchable: ["extension", "name", "pause_name"],
+  },
+  "/callcenter/reports/unlocks": {
+    factoryKey: "cc-unlocks-report",
+    searchable: ["extension", "agent_name", "pause_name", "unlocked_by"],
+  },
+};
+
+function paramsFromUrl(path: string): QueryParams {
+  const qIdx = path.indexOf("?");
+  if (qIdx < 0) return {};
+  const out: Record<string, unknown> = {};
+  const usp = new URLSearchParams(path.slice(qIdx + 1));
+  for (const [k, v] of usp.entries()) {
+    if (/^-?\d+$/.test(v)) out[k] = Number(v);
+    else out[k] = v;
+  }
+  return out as QueryParams;
+}
+
+export async function handleReportGet<T>(
+  path: string,
+): Promise<ApiResponse<T> | null> {
+  const cleanPath = path.replace(/\?.*$/, "").replace(/\/$/, "");
+  const conf = REPORT_MAP[cleanPath];
+  if (!conf) return null;
+
+  const factory = factoryFor(conf.factoryKey);
+  if (!factory) return null;
+
+  // Gera o dataset agregado fresco a cada hit. Custo: 100-500 items, ~5ms.
+  // Trade-off: dados não persistem entre requests (sem IndexedDB), mas o
+  // seed determinístico mantém o mesmo conjunto em refetches.
+  const items = factory() as Record<string, unknown>[];
+
+  // Pagina via applyQuery genérico — useGenericData espera shape
+  // { data, pagination: {...} } já adaptado.
+  const params = paramsFromUrl(path);
+  const result = applyQuery(items, params, {
+    searchable: conf.searchable,
+    filterable: {},
+    defaultSort: undefined,
+  });
+
+  console.debug(
+    `[demo] GET ${path} → report "${conf.factoryKey}" (${result.pagination.total} rows)`,
+  );
+  return { data: result as unknown as T, status: 200 };
+}

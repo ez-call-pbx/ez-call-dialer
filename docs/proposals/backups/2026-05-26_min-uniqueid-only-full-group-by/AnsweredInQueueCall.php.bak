@@ -1,0 +1,132 @@
+<?php
+
+namespace App\Model\Call;
+
+use Illuminate\Database\Capsule\Manager as DB;
+
+class AnsweredInQueueCall extends ExtendedAsteriskCall
+{
+
+  //mapeando os campos
+  public static $defaultFields = [
+    'type' => "'ANSWEREDINQUEUE' as type",
+    'uniqueid' => 'r.uniqueid',
+    'linkedid' => 'r.linkedid',
+    'queue_id' => 'f.queue_id',
+    'calldate' => 'f.start_time as calldate',
+    'src' => 'r.dst as src',
+    // Em chamadas do ez-call-dialer, r.src na linha-agente é 'DISC_<campaign_id>'
+    // (marcador), não o número discado. Recupera-se o número real via LEFT JOIN
+    // com a perna `encaminhamento-local` (alias `e`, com `e.real_dst` = MAX(dst)).
+    // Para inbound real, e.real_dst é NULL e cai em r.src (que já é o número externo).
+    'dst' => 'COALESCE(e.real_dst, r.src) as dst',
+    'extension' => 'r.dst as extension',
+    'answered' => "'1' as answered",
+    'disposition' => "'ANSWERED' as disposition",
+    'duration' => 'SUM(f.duration + f.total_call_time) as duration',
+    'billsec' => 'SUM(CASE WHEN r.disposition = \'ANSWERED\' THEN r.billsec ELSE 0 END) as billsec'
+  ];
+
+
+  /**
+   * Method buildQuery
+   * Build the query for outgoing calls
+   * @param array $options An array of options to filter the outgoing calls.
+   * @param array $fields An array of fields to wrap in the query.
+   * @return \Illuminate\Database\Eloquent\Builder
+   */
+  public static function buildQuery(array $options = [], array $fields = null)
+  {
+    $model = self::getModel();
+
+    $defOptions = array(
+      'date_start'  => date('Y-m-d'),
+      'date_end'    => date('Y-m-d'),
+      'time_start' => '00:00:00',
+      'time_end' => '23:59:59',
+    );
+
+    $options        = array_filter($options);
+    $options        = array_merge($defOptions, $options);
+
+    $date_start     = $options['date_start'];
+    $date_end       = (isset($options['date_end'])) ? $options['date_end'] : $options['date_start'];
+    $time_start     = $options['time_start'];
+    $time_end       = $options['time_end'];
+
+    // Concatena data e hora para formar o datetime completo
+    $datetime_start = $date_start . ' ' . $time_start;
+    $datetime_end = $date_end . ' ' . $time_end;
+
+
+    // Usa os campos padrão se $wrapFields estiver vazio
+    $fieldsToUse = !empty($fields) ? $fields : array_values(self::$defaultFields);
+    $wrapFields = self::wrapFields($fieldsToUse);
+
+
+    // Primeira subconsulta usando Eloquent Model
+    $chamadasAtendidasFila = $model::select([
+      'linkedid',
+      DB::raw('dst AS queue_id'),
+      DB::raw('MIN(calldate) AS start_time'),
+      DB::raw('MAX(calldate) AS end_time'),
+      DB::raw('TIMESTAMPDIFF(SECOND, MIN(calldate), MAX(calldate)) AS total_call_time'),
+      DB::raw('MAX(CASE WHEN disposition = \'ANSWERED\' THEN duration ELSE 0 END) AS duration'),
+    ])
+      ->whereColumn('uniqueid', 'linkedid')
+      //!IMPORTANT: COLLATE utf8mb4_unicode_ci é necessário para evitar o erro 1055
+      ->whereRaw('lastapp COLLATE utf8mb4_unicode_ci = \'Queue\'')
+      // INCLUI chamadas do ez-call-dialer: ext-queues (inbound real) OU linha-raiz
+      // com src começando com DISC_ (convenção do discador novo, 2026-05-26).
+      // Antes era apenas `dcontext = 'ext-queues'` — excluía dialer indevidamente.
+      ->whereRaw(
+        '(dcontext COLLATE utf8mb4_unicode_ci = \'ext-queues\' ' .
+        'OR src LIKE \'DISC\\_%\')'
+      )
+      ->whereBetween('calldate', [$datetime_start, $datetime_end])
+      ->groupBy('linkedid', 'dst');
+
+    // Subquery para recuperar o número real discado pelo dialer.
+    // A perna `encaminhamento-local` tem `dst` = número externo discado pelo dialer.
+    // Em inbound real essa perna não existe — LEFT JOIN devolve NULL e o COALESCE
+    // do SELECT cai em `r.src` (que já é o número externo do chamador).
+    $encaminhamento = $model::select([
+      'linkedid',
+      DB::raw('MAX(dst) AS real_dst'),
+    ])
+      ->where('dcontext', 'encaminhamento-local')
+      ->whereBetween('calldate', [$datetime_start, $datetime_end])
+      ->groupBy('linkedid');
+
+    // Consulta final usando o modelo CdrLog
+    //
+    // IMPORTANTE: a ORDEM de mergeBindings() abaixo importa MUITO. Eloquent constrói
+    // o array de bindings na ordem dos métodos chamados, MAS escreve a SQL na ordem
+    // FROM → JOIN → LEFT JOIN → WHERE. Se invertermos a ordem dos merges, os bindings
+    // saem deslocados (encaminhamento-local cai na posição de calldate, etc.) e a
+    // query roda com filtros sem sentido — retornando 0 linhas silenciosamente.
+    //
+    // Solução: usar `from(DB::raw)` + `joinSub(DB::raw)` com mergeBindings na MESMA
+    // ordem em que os fragmentos aparecem na SQL final. Não usar `leftJoinSub` do
+    // Eloquent porque ele insere os bindings em ponto interno do array, fora de ordem.
+    return $model::from(DB::raw("({$chamadasAtendidasFila->toSql()}) as f"))
+      ->mergeBindings($chamadasAtendidasFila->getQuery())                            // bindings: subquery f
+      ->join('cdr_logs as r', 'f.linkedid', '=', 'r.linkedid')
+      ->leftJoin(
+        DB::raw("({$encaminhamento->toSql()}) as e"),
+        'e.linkedid', '=', 'f.linkedid'
+      )
+      ->mergeBindings($encaminhamento->getQuery())                                   // bindings: subquery e
+      // RESTRINGE JOIN: antes era `LIKE 'from%'` (amplo). Com a inclusão de chamadas
+      // do dialer, `from%` casava tanto `from-internal` (linha-raiz do dialer)
+      // quanto `from-queue-exten-internal` (linha do agente atendendo), duplicando
+      // linhas no resultado. Agora restringe à linha exata onde o agente atende —
+      // semântica idêntica para inbound real E dialer.
+      ->where('r.dcontext', 'from-queue-exten-internal')
+      ->where('r.disposition', 'ANSWERED')
+      ->whereBetween('r.calldate', [$datetime_start, $datetime_end])
+      ->select($wrapFields)
+      ->groupBy('f.linkedid', 'f.queue_id', 'f.start_time', 'r.src', 'r.dst', 'e.real_dst')
+      ->orderBy('start_time');
+  }
+}

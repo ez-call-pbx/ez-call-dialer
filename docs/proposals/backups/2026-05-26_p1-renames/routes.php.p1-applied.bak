@@ -1,0 +1,461 @@
+<?php
+
+namespace App\Config;
+
+if (!isset($app)) die('App not loaded!');
+
+use App\Controller\AuthController;
+
+
+use App\Controller\UserController;
+use App\Controller\RoleController;
+use App\Middleware\PermissionMiddleware;
+use App\Middleware\AgentAuthMiddleware;
+use App\Controller\AgentController;
+use App\Controller\EventController;
+use App\Controller\PanelController;
+use App\Controller\PauseController;
+use App\Controller\QueueController;
+use App\Controller\PhoneListController;
+use App\Controller\FileController;
+use App\Controller\SystemController;
+use App\Controller\SettingController;
+
+
+//reports
+use App\Controller\ProjectController;
+use App\Controller\DashboardController;
+use App\Controller\ExtensionController;
+use App\Controller\AgentPanelController;
+use App\Controller\DepartmentController;
+use App\Controller\StatsController;
+use App\Controller\MonitorController;
+
+use App\Controller\QueueMemberController;
+use App\Controller\ReportPauseController;
+use App\Controller\ReportUnlockController;
+
+use App\Controller\ReportController;
+use App\Controller\ReportPbxController;
+use App\Controller\ReportQueueController;
+use App\Controller\ReportCallCenterController;
+use App\Controller\ReportCallProcessedController;
+
+use App\Controller\AgentSummaryController;
+use App\Controller\NotificationController;
+use App\Controller\ErrorViewController;
+
+
+
+use App\Controller\FlowController;
+use App\Controller\FlowAudioController;
+use App\Controller\IntegrationController;
+
+/**
+ * **************** FLOW ROUTES ****************
+ */
+
+$app->group('/flows', function ($group) {
+  $group->get('/', [FlowController::class, 'index']);
+  $group->get('/list', [FlowController::class, 'list']);
+  $group->get('/{id}', [FlowController::class, 'show']);
+  $group->post('/', [FlowController::class, 'create']);
+  $group->put('/{id}', [FlowController::class, 'update']);
+  $group->delete('/{id}', [FlowController::class, 'delete']);
+
+  $group->group('/files', function ($filesGroup) {
+    $filesGroup->group('/audios', function ($audiosGroup) {
+      $audiosGroup->get('/{directory}/list', [FlowAudioController::class, 'listAudioFiles']);
+      $audiosGroup->get('/list-directories', [FlowAudioController::class, 'listAudioDirectories']);
+      $audiosGroup->get('/stream/{directory}/{file}', [FlowAudioController::class, 'streamAudioFile']);
+      $audiosGroup->post('/create-directory', [FlowAudioController::class, 'createAudioDirectory']);
+      $audiosGroup->put('/rename-directory', [FlowAudioController::class, 'renameAudioDirectory']);
+      $audiosGroup->put('/rename-file', [FlowAudioController::class, 'renameAudioFile']);
+      $audiosGroup->delete('/directory', [FlowAudioController::class, 'deleteAudioDirectory']);
+      $audiosGroup->delete('/file', [FlowAudioController::class, 'deleteAudioFile']);
+      $audiosGroup->post('/upload/{directory}', [FlowAudioController::class, 'uploadAudioFile']);
+    });
+  });
+})->add(new PermissionMiddleware('flows'));
+
+/**
+ *
+ * **************** INTEGRATION ROUTES ****************
+ *
+ */
+$app->group('/integrations', function ($group) {
+  $group->get('/', [IntegrationController::class, 'index']);
+  $group->get('/list/', [IntegrationController::class, 'list']);
+  $group->get('/list/{provider}', [IntegrationController::class, 'list']);
+  $group->get('/{id}', [IntegrationController::class, 'show']);
+  $group->post('/', [IntegrationController::class, 'create']);
+  $group->put('/{id}', [IntegrationController::class, 'update']);
+  $group->put('/{id}/toggle-active', [IntegrationController::class, 'toggleActive']);
+  $group->delete('/{id}', [IntegrationController::class, 'delete']);
+  $group->post('/{id}/test', [IntegrationController::class, 'test']);
+})->add(new PermissionMiddleware('integrations'));
+
+
+/**
+ *
+ * **************** CALLCENTER ROUTES ****************
+ *
+ */
+$app->group('/callcenter', function ($group) {
+
+  $group->group('/notifications', function ($notificationGroup) {
+    $notificationGroup->post('/extension', [NotificationController::class, 'sendAgentNotification']);
+    $notificationGroup->post('/extension-call', [NotificationController::class, 'sendNotificationCall']);
+    $notificationGroup->post('/agent-forward', [NotificationController::class, 'sendAgentForwardMessage']);
+  });
+
+  $group->group('/projects', function ($projectGroup) {
+    $projectGroup->get('/', [ProjectController::class, 'index']);
+    $projectGroup->get('/list', [ProjectController::class, 'list']);
+    $projectGroup->get('/{id}', [ProjectController::class, 'show']);
+    $projectGroup->post('/', [ProjectController::class, 'create']);
+    $projectGroup->put('/{id}', [ProjectController::class, 'update']);
+    $projectGroup->delete('/{id}', [ProjectController::class, 'delete']);
+  });
+
+  $group->group('/pauses', function ($pauseGroup) {
+    $pauseGroup->get('/', [PauseController::class, 'index']);
+    $pauseGroup->get('/list', [PauseController::class, 'list']);
+    $pauseGroup->get('/{id}', [PauseController::class, 'show']);
+    $pauseGroup->post('/', [PauseController::class, 'create']);
+    $pauseGroup->put('/{id}', [PauseController::class, 'update']);
+    $pauseGroup->put('/toggle/{id}', [PauseController::class, 'toggle']);
+    $pauseGroup->delete('/{id}', [PauseController::class, 'delete']);
+  });
+
+  $group->group('/agents', function ($agentsGroup) {
+    $agentsGroup->get('/', [AgentController::class, 'index']);
+    $agentsGroup->get('/list', [AgentController::class, 'list']);
+    $agentsGroup->get('/{id}', [AgentController::class, 'show']);
+    $agentsGroup->post('/', [AgentController::class, 'create']);
+    $agentsGroup->put('/{id}', [AgentController::class, 'update']);
+    $agentsGroup->delete('/{id}', [AgentController::class, 'delete']);
+  });
+
+  $group->group('/agent', function ($agentGroup) {
+    $agentGroup->group('/summary/{id}', function ($summaryGroup) {
+      $summaryGroup->get('/overview', [AgentSummaryController::class, 'overview']);
+      $summaryGroup->get('/events', [AgentSummaryController::class, 'eventsToday']);
+      $summaryGroup->get('/locks/today', [AgentSummaryController::class, 'locksToday']);
+
+      $summaryGroup->group('/calls', function ($summaryCallsGroup) {
+        $summaryCallsGroup->get('/', [AgentSummaryController::class, 'index']);
+        $summaryCallsGroup->get('/hourly-outgoing', [AgentSummaryController::class, 'hourlyOutgoing']);
+        $summaryCallsGroup->get('/hourly-incoming', [AgentSummaryController::class, 'hourlyIncoming']);
+        $summaryCallsGroup->get('/hourly-internal', [AgentSummaryController::class, 'hourlyInternal']);
+      });
+
+      $summaryGroup->group('/historic', function ($summaryHistoricGroup) {
+        $summaryHistoricGroup->get('/7d', [AgentSummaryController::class, 'historic7d']);
+        $summaryHistoricGroup->get('/weeks/{days}', [AgentSummaryController::class, 'historicWeeks']);
+        $summaryHistoricGroup->get('/locks/{days}', [AgentSummaryController::class, 'historicLocks']);
+      });
+    });
+  });
+
+  $group->group('/events', function ($eventGroup) {
+    $eventGroup->get('/', [EventController::class, 'index']);
+    $eventGroup->get('/logged', [EventController::class, 'getLogged']);
+    $eventGroup->get('/paused', [EventController::class, 'getPaused']);
+    $eventGroup->get('/locked', [EventController::class, 'getLocked']);
+    $eventGroup->put('/toggle-dnd', [EventController::class, 'toggleDND']);
+
+    $eventGroup->post('/login', [EventController::class, 'login']);
+    $eventGroup->post('/logout', [EventController::class, 'logout']);
+    $eventGroup->post('/pause', [EventController::class, 'pause']);
+    $eventGroup->post('/unpause', [EventController::class, 'unpause']);
+    $eventGroup->post('/unlock', [EventController::class, 'unlock']);
+
+    $eventGroup->post('/call-hangup', [EventController::class, 'callHangup']);
+    $eventGroup->post('/call-transfer', [EventController::class, 'callTransfer']);
+
+    $eventGroup->put('/validate/{id}', [EventController::class, 'validate']);
+  });
+
+})->add(new PermissionMiddleware('callcenter'));
+
+// /callcenter/reports/* — fora do grupo /callcenter para que COORDINATOR (que tem `reports`
+// mas não `callcenter`) consiga acessar. Slim aplica middleware do grupo PAI em cadeia.
+$app->group('/callcenter/reports', function ($reportsGroup) {
+  $reportsGroup->group('/unlocks', function ($unlockGroup) {
+    $unlockGroup->get('/', [ReportUnlockController::class, 'index']);
+    $unlockGroup->delete('/{id}', [ReportUnlockController::class, 'delete']);
+  });
+  $reportsGroup->group('/pauses', function ($pauseGroup) {
+    $pauseGroup->get('/', [ReportPauseController::class, 'index']);
+    $pauseGroup->delete('/{id}', [ReportPauseController::class, 'delete']);
+  });
+  $reportsGroup->group('/historic', function ($historicGroup) {
+    $historicGroup->get('/teste/', [ReportCallCenterController::class, 'teste']);
+    $historicGroup->get('/analytic/', [ReportCallCenterController::class, 'analytic']);
+    $historicGroup->get('/synthetic/', [ReportCallCenterController::class, 'synthetic']);
+  });
+})->add(new PermissionMiddleware('reports'));
+
+/**
+ *
+ * **************** PBX ROUTES ****************
+ *
+ */
+$app->group('/pbx', function ($group) {
+  $group->group('/departments', function ($departmentGroup) {
+    $departmentGroup->get('/', [DepartmentController::class, 'index']);
+    $departmentGroup->get('/list', [DepartmentController::class, 'list']);
+    $departmentGroup->get('/{id}', [DepartmentController::class, 'show']);
+    $departmentGroup->post('/', [DepartmentController::class, 'create']);
+    $departmentGroup->put('/{id}', [DepartmentController::class, 'update']);
+    $departmentGroup->put('/toggle/{id}', [DepartmentController::class, 'toggle']);
+    $departmentGroup->delete('/{id}', [DepartmentController::class, 'delete']);
+  });
+
+  $group->group('/extensions', function ($extensionGroup) {
+    $extensionGroup->get('/', [ExtensionController::class, 'index']);
+    $extensionGroup->get('/list', [ExtensionController::class, 'list']);
+    $extensionGroup->get('/{extension}', [ExtensionController::class, 'show']);
+    $extensionGroup->post('/', [ExtensionController::class, 'create']);
+    $extensionGroup->put('/{extension}', [ExtensionController::class, 'update']);
+    $extensionGroup->delete('/{extension}', [ExtensionController::class, 'delete']);
+  });
+})->add(new PermissionMiddleware('pbx'));
+
+// /pbx/reports/* — área `reports` (coordenador acessa sem ter `pbx`).
+$app->group('/pbx/reports', function ($reportsGroup) {
+  $reportsGroup->group('/historic', function ($historicGroup) {
+    $historicGroup->get('/analytic/', [ReportPbxController::class, 'analytic']);
+    $historicGroup->get('/synthetic/', [ReportPbxController::class, 'synthetic']);
+  });
+})->add(new PermissionMiddleware('reports'));
+
+/**
+ *
+ * **************** QUEUE ROUTES ****************
+ *
+ */
+
+$app->group('/queues', function ($group) {
+  $group->get('/', [QueueController::class, 'index']);
+  $group->get('/list/', [QueueController::class, 'list']);
+  $group->get('/list-with-agents/', [QueueController::class, 'listWithAgents']);
+  $group->get('/show/{queue_id}/', [QueueController::class, 'show']);
+  $group->post('/', [QueueController::class, 'create']);
+  $group->put('/{extension}', [QueueController::class, 'update']);
+  $group->delete('/{extension}', [QueueController::class, 'delete']);
+
+  $group->group('/{id}/members', function ($membersGroup) {
+    $membersGroup->get('/', [QueueMemberController::class, 'index']);
+    $membersGroup->get('/list/', [QueueMemberController::class, 'list']);
+    $membersGroup->put('/', [QueueMemberController::class, 'replace']);
+    $membersGroup->post('/', [QueueMemberController::class, 'create']);
+    $membersGroup->delete('/{extension}', [QueueMemberController::class, 'delete']);
+  });
+})->add(new PermissionMiddleware('queues'));
+
+// /queues/reports/* — área `reports`.
+$app->group('/queues/reports', function ($reportsGroup) {
+  $reportsGroup->group('/historic', function ($historicGroup) {
+    $historicGroup->get('/sla/', [ReportQueueController::class, 'sla']);
+    $historicGroup->get('/sla/timeseries/', [ReportQueueController::class, 'slaTimeseries']);
+  });
+})->add(new PermissionMiddleware('reports'));
+
+/**
+ *
+ * **************** CALL ROUTES ****************
+ *
+ */
+$app->group('/call', function ($queueGroup) {
+  $queueGroup->group('/reports', function ($reportsGroup) {
+    $reportsGroup->group('/historic', function ($historicGroup) {
+      $historicGroup->post('/abandoned', [ReportCallProcessedController::class, 'abandoned']);
+      $historicGroup->post('/incoming', [ReportCallProcessedController::class, 'incoming']);
+      $historicGroup->post('/internal', [ReportCallProcessedController::class, 'internal']);
+      $historicGroup->post('/outgoing', [ReportCallProcessedController::class, 'outgoing']);
+      $historicGroup->get('/last-processed', [ReportCallProcessedController::class, 'lastProcessed']);
+    });
+
+    // P1 (2026-05-26) — era /reports/recent/* (apontando para cdr_logs, nome
+    // enganoso). Subiu um nível para /reports/* — endpoints públicos de consulta
+    // de chamada (PBX + Call Center, indiferente). Controller mantém-se igual.
+    $reportsGroup->get('/abandoned/', [ReportController::class, 'abandoned']);
+    $reportsGroup->get('/incoming/', [ReportController::class, 'incoming']);
+    $reportsGroup->get('/internal/', [ReportController::class, 'internal']);
+    $reportsGroup->get('/outgoing/', [ReportController::class, 'outgoing']);
+    $reportsGroup->get('/last-call/', [ReportController::class, 'lastCall']);
+  });
+})->add(new PermissionMiddleware('reports'));
+
+/**
+ *
+ * **************** AUTH ROUTES ****************
+ *
+ */
+// /auth/* — login/logout são públicos (via AuthMiddleware global por nome).
+// check/profile exigem sessão válida (também garantida pelo AuthMiddleware global).
+// Não precisa middleware de autorização adicional — qualquer role autenticada acessa.
+$app->group('/auth', function ($group) {
+  $group->get('/check/', [AuthController::class, 'check']);
+  $group->any('/profile/', [AuthController::class, 'profile']);
+  $group->post('/login/', [AuthController::class, 'login'])->setName('login');
+  $group->put('/logout/', [AuthController::class, 'logout'])->setName('logout');
+});
+
+/**
+ *
+ * **************** USER ROUTES ****************
+ *
+ */
+$app->group('/users', function ($group) {
+  $group->get('/', [UserController::class, 'index']);
+  $group->get('/list', [UserController::class, 'list']);
+  $group->get('/{id}', [UserController::class, 'show']);
+  $group->post('/', [UserController::class, 'create']);
+  $group->put('/{id}', [UserController::class, 'update']);
+  $group->delete('/{id}', [UserController::class, 'delete']);
+  $group->get('/session-extension/{extension}', [UserController::class, 'getSessionByExtension']);
+})->add(new PermissionMiddleware('admin'));
+
+
+/**
+ *
+ * **************** ROLE ROUTES ****************
+ *
+ */
+$app->group('/roles', function ($group) {
+  $group->get('/list', [RoleController::class, 'list']);
+})->add(new PermissionMiddleware('admin'));
+
+
+/**
+ *
+ * **************** PHONE-LIST ROUTES ****************
+ *
+ */
+$app->group('/phone-list', function ($group) {
+  $group->get('/', [PhoneListController::class, 'index']);
+  $group->get('/{id}', [PhoneListController::class, 'show']);
+  $group->post('/', [PhoneListController::class, 'create']);
+  $group->put('/{id}', [PhoneListController::class, 'update']);
+  $group->delete('/{id}', [PhoneListController::class, 'delete']);
+})->add(new PermissionMiddleware('phone-list'));
+
+$app->group('/system', function ($group) {
+  $group->get('/view-errors-logs', [ErrorViewController::class, 'index']);
+  $group->get('/reload-core', [SystemController::class, 'reloadCoreAdmin']);
+  $group->get('/teste', [SystemController::class, 'teste']);
+  $group->get('/teste-call-queue', [SystemController::class, 'testeCallQueue']);
+  $group->post('/stats/reprocess', [SystemController::class, 'reprocessStats']);
+  $group->get('/settings/', [SettingController::class, 'index']);
+  $group->put('/settings/{id}', [SettingController::class, 'update']);
+})->add(new PermissionMiddleware('system'));
+
+
+// Gravações de chamada — parte do mundo de relatórios.
+$app->group('/files', function ($group) {
+  $group->get('/download-record/{file_id}', [FileController::class, 'downloadRecord']);
+  $group->get('/convert-record/{file_id}', [FileController::class, 'convertRecord']);
+  $group->get('/load-record/{file_id}', [FileController::class, 'loadRecord']);
+})->add(new PermissionMiddleware('reports'));
+
+
+/**
+ *
+ * **************** PANEL ROUTES ****************
+ *
+ */
+
+$app->group('/panel', function ($panelGroup) {
+  $panelGroup->group('/agents', function ($agentsGroup) {
+    $agentsGroup->get('/active', [PanelController::class, 'getActiveAgents']);
+    $agentsGroup->get('/logged', [PanelController::class, 'getLoggedAgents']);
+    $agentsGroup->get('/paused', [PanelController::class, 'getPausedAgents']);
+    $agentsGroup->get('/paused-status', [PanelController::class, 'getPausedStatus']);
+  });
+
+  $panelGroup->group('/extensions', function ($extensionsGroup) {
+    $extensionsGroup->get('/active', [PanelController::class, 'getActiveExtensions']);
+  });
+})->add(new PermissionMiddleware('monitor'));
+
+
+/**
+ * Painel exclusivo para operadores (AUTH)
+ * **************** OPERATOR PANEL ROUTES ****************
+ *
+ */
+
+$app->group('/painel-agentes', function ($group) {
+
+  $group->post('/login/', [AgentPanelController::class, 'login'])->setName('login');
+  $group->put('/logout/', [AgentPanelController::class, 'logout'])->setName('logout');
+  $group->get('/check/', [AgentPanelController::class, 'check']);
+  $group->any('/profile/', [AgentPanelController::class, 'profile']);
+  $group->get('/pause-list/{project_id}/', [AgentPanelController::class, 'pauseList']);
+  $group->post('/unlock/', [AgentPanelController::class, 'unlock']);
+  $group->post('/pause/', [AgentPanelController::class, 'pause']);
+  $group->post('/unpause/', [AgentPanelController::class, 'unpause']);
+
+  $group->post('/remove-dnd/', [AgentPanelController::class, 'removeDND']);
+  $group->post('/unlock-request/', [AgentPanelController::class, 'unlockRequest']);
+  $group->post('/make-call/', [AgentPanelController::class, 'makeCall']);
+  $group->post('/make-call-by-queue/', [AgentPanelController::class, 'makeCallByQueue']);
+
+  $group->get('/last-calls/', [AgentPanelController::class, 'getLastCalls']);
+  $group->get('/last-events/', [AgentPanelController::class, 'getLastEvents']);
+  $group->get('/device-state/', [AgentPanelController::class, 'getDeviceState']);
+
+  $group->get('/phone-list', [PhoneListController::class, 'agentPhoneList']);
+})->add(new AgentAuthMiddleware());
+
+
+
+// Dashboards — qualquer área autenticada acessa (admin/callcenter/pbx/queues/monitor/reports).
+// Decisão: dashboards é entrada do sistema, não justifica gating fino.
+$app->group('/dashboards', function ($dashGroup) {
+  $dashGroup->get('/pbx/', [DashboardController::class, 'pbx']);
+  $dashGroup->get('/callcenter/', [DashboardController::class, 'callcenter']);
+  $dashGroup->get('/queue/', [DashboardController::class, 'queue']);
+  $dashGroup->get('/record/', [DashboardController::class, 'record']);
+  $dashGroup->get('/monitoring/', [DashboardController::class, 'monitoring']);
+  $dashGroup->get('/home-departments/', [DashboardController::class, 'homeDepartments']);
+  $dashGroup->get('/home-projects/', [DashboardController::class, 'homeProjects']);
+})->add(new PermissionMiddleware(['admin', 'callcenter', 'pbx', 'queues', 'monitor', 'reports']));
+
+
+$app->group('/monitor', function ($monitorGroup) {
+  $monitorGroup->get('/queues-list/', [MonitorController::class, 'queuesList']);
+  $monitorGroup->get('/queues-members/', [MonitorController::class, 'queuesMembers']);
+  $monitorGroup->get('/queues-information/', [MonitorController::class, 'queuesInformation']);
+  $monitorGroup->post('/queue-information/', [MonitorController::class, 'queueInformation']);
+  $monitorGroup->get('/extension-queues/', [MonitorController::class, 'extensionQueues']);
+  $monitorGroup->get('/dnd/', [MonitorController::class, 'dnd']);
+  $monitorGroup->get('/core-show-channels/', [MonitorController::class, 'coreShowChannels']);
+  $monitorGroup->get('/core-show-channels-info/', [MonitorController::class, 'coreShowChannelsInfo']);
+  $monitorGroup->get('/extensions-states/', [MonitorController::class, 'extensionsStates']);
+})->add(new PermissionMiddleware('monitor'));
+
+
+$app->group('/stats', function ($group) {
+  $group->post('/extension-performance-aggregated/', [StatsController::class, 'extensionPerformanceAggregated']);
+})->add(new PermissionMiddleware('system'));
+
+// $app->get('/', [ApiController::class, 'index']);
+
+$app->get('/health', [SystemController::class, 'health'])->setName('health');
+
+
+$app->post('/client-socket/send/', function ($request, $response, $args) {
+
+  $body = $request->getParsedBody();
+  try {
+    // decode data from the caller
+    \App\WebSocket\Client\Command::sendWithOption('message', $body, $body);
+  } catch (\Exception $e) {
+    return $response->withJson(['message' => $e->getMessage()], 422);
+  }
+  return $response->withJson(['status' => 'ok', 'options' => $body]);
+})->add(new PermissionMiddleware('monitor'));

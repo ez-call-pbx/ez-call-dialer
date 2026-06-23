@@ -1,0 +1,164 @@
+<?php
+
+namespace App\Model\Call;
+
+use App\Model\AsteriskCdr\CdrLog;
+use App\Model\AsteriskCdr\CdrRecent;
+
+use Illuminate\Database\Capsule\Manager as DB;
+
+class AbandonedInQueueCall extends ExtendedAsteriskCall
+{
+
+  // public static $defaultFields = [
+  //   "'ABANDONEDINQUEUE' AS type",
+  //   'uniqueid',
+  //   'linkedid',
+  //   'queue_id',
+  //   'calldate',
+  //   "NULL AS src",
+  //   'src AS dst',
+  //   "NULL AS extension",
+  //   "0 AS answered",
+  //   "'NO ANSWER' AS disposition",
+  //   'duration',
+  //   "'0' AS billsec"
+  // ];
+
+  //mapeando os campos
+  public static $defaultFields = [
+    'type' => "'ABANDONEDINQUEUE' AS type",
+    'uniqueid' => 'no_answered_calls.uniqueid',
+    'linkedid' => 'no_answered_calls.linkedid',
+    'queue_id' => 'no_answered_calls.queue_id',
+    'calldate' => 'no_answered_calls.calldate',
+    'src' => "NULL AS src",
+    // Em chamadas do ez-call-dialer NÃO atendidas, `no_answered_calls.src` é
+    // 'DISC_<campaign_id>' (marcador), não o número discado. Recupera-se o número
+    // real via LEFT JOIN com a perna `encaminhamento-local` (alias `e`, com
+    // `e.real_dst` = MAX(dst)). Para inbound real abandonada, e.real_dst é NULL
+    // e cai em no_answered_calls.src (que já é o número externo do chamador).
+    'dst' => 'COALESCE(e.real_dst, no_answered_calls.src) as dst',
+    'extension' => 'NULL as extension',
+    'answered' => "0 AS answered",
+    'disposition' => "'NO ANSWER' AS disposition",
+    'duration' => 'no_answered_calls.duration',
+    'billsec' => "'0' AS billsec"
+  ];
+
+  /**
+   * Method buildQuery
+   * Build the query for outgoing calls
+   * @param array $options An array of options to filter the outgoing calls.
+   * @param array $fields An array of fields to wrap in the query.
+   * @return \Illuminate\Database\Eloquent\Builder
+   */
+  public static function buildQuery(array $options = [], array $fields = null)
+  {
+
+    $model = self::getModel();
+
+
+    $defOptions = array(
+      'date_start'  => date('Y-m-d'),
+      'date_end'    => date('Y-m-d'),
+      'time_start' => '00:00:00',
+      'time_end' => '23:59:59',
+    );
+
+    $options        = array_filter($options);
+    $options        = array_merge($defOptions, $options);
+
+    $date_start     = $options['date_start'];
+    $date_end       = (isset($options['date_end'])) ? $options['date_end'] : $options['date_start'];
+    $time_start     = $options['time_start'];
+    $time_end       = $options['time_end'];
+
+    // Concatena data e hora para formar o datetime completo
+    $datetime_start = $date_start . ' ' . $time_start;
+    $datetime_end = $date_end . ' ' . $time_end;
+
+
+    // Usa os campos padrão se $wrapFields estiver vazio
+    $fieldsToUse = !empty($fields) ? $fields : array_values(self::$defaultFields);
+    $wrapFields = self::wrapFields($fieldsToUse);
+
+    // Primeira Subconsulta (call_durations)
+    $callDurations = $model::select([
+      'uniqueid',
+      'linkedid',
+      'src',
+      DB::raw('dst AS queue_id'),
+      DB::raw('MIN(calldate) AS start_time'),
+      DB::raw('MAX(calldate + INTERVAL duration SECOND) AS end_time'),
+      DB::raw('SUM(duration) AS total_duration'),
+      DB::raw('COUNT(*) AS call_attempts'),
+    ])
+      ->where('lastapp', 'Queue')
+      ->whereBetween('calldate', [$datetime_start, $datetime_end])
+      ->groupBy('linkedid', 'dst', 'src');
+
+    // Segunda Subconsulta (no_answered_calls)
+    $noAnsweredCalls = $model::from(DB::raw("({$callDurations->toSql()}) as cd"))
+      ->mergeBindings($callDurations->getQuery())
+      ->select([
+        'cd.src',
+        'cd.uniqueid',
+        'cd.linkedid',
+        'cd.queue_id',
+        DB::raw('cd.start_time AS calldate'),
+        DB::raw('TIMESTAMPDIFF(SECOND, cd.start_time, cd.end_time) AS duration')
+      ])
+      ->whereNotExists(function ($query) use ($datetime_start, $datetime_end) {
+        $query->select(DB::raw(1))
+          ->from('cdr_logs as cr')
+          ->whereRaw('cr.linkedid = cd.linkedid')
+          // CRITÉRIO ROBUSTO (2026-05-26): casa atendimento pelo `dcontext` específico
+          // da perna do agente, em vez de `cr.src = cd.src` que era frágil — vide nota
+          // abaixo. Funciona consistentemente para inbound real E chamadas do dialer.
+          ->where('cr.dcontext', 'from-queue-exten-internal')
+          // ─── CRITÉRIO ANTIGO (mantido como referência, NÃO REATIVAR sem leitura) ───
+          // ->whereRaw('cr.src = cd.src')
+          //
+          // Por que era frágil: em chamadas do dialer, TODAS as pernas têm o MESMO
+          // `src` (o MARCADOR `DISC_<campaign_id>`). A junção `cr.src = cd.src`
+          // casava acidentalmente entre a perna Queue e a perna Dial do agente,
+          // produzindo NOT EXISTS dependente de detalhe interno da chamada.
+          // Para inbound real funcionava por acaso (src do cliente propagado nas
+          // pernas internas). Para dialer, comportamento imprevisível.
+          // ───────────────────────────────────────────────────────────────────────
+          ->where('cr.lastapp', 'Dial')
+          ->where('cr.disposition', 'ANSWERED')
+          ->whereBetween('cr.calldate', [$datetime_start, $datetime_end]);
+      });
+
+    // Subquery para recuperar o número real discado pelo dialer.
+    // A perna `encaminhamento-local` tem `dst` = número externo discado pelo dialer.
+    // Em inbound real abandonada essa perna não existe — LEFT JOIN devolve NULL e o
+    // COALESCE do SELECT cai em `no_answered_calls.src` (já é o número externo).
+    $encaminhamento = $model::select([
+      'linkedid',
+      DB::raw('MAX(dst) AS real_dst'),
+    ])
+      ->where('dcontext', 'encaminhamento-local')
+      ->whereBetween('calldate', [$datetime_start, $datetime_end])
+      ->groupBy('linkedid');
+
+    // Consulta Final usando Eloquent.
+    //
+    // IMPORTANTE: a ordem de mergeBindings + leftJoin importa. Bug visto no Passo 3
+    // (`leftJoinSub` insere bindings em ponto interno do array, fora de ordem da SQL
+    // renderizada). Padrão correto: `leftJoin(DB::raw(subquery))` + `mergeBindings`
+    // na MESMA ordem em que os fragmentos aparecem na SQL final (FROM → JOIN → WHERE).
+    return $model::from(DB::raw("({$noAnsweredCalls->toSql()}) as no_answered_calls"))
+      ->mergeBindings($noAnsweredCalls->getQuery())                       // bindings do FROM
+      ->leftJoin(
+        DB::raw("({$encaminhamento->toSql()}) as e"),
+        'e.linkedid', '=', 'no_answered_calls.linkedid'
+      )
+      ->mergeBindings($encaminhamento->getQuery())                        // bindings do LEFT JOIN
+      ->select($wrapFields)
+      ->whereBetween('no_answered_calls.calldate', [$datetime_start, $datetime_end])
+      ->orderBy('no_answered_calls.queue_id');
+  }
+}

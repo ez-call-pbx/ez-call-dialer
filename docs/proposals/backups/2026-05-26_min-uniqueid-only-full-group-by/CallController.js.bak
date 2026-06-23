@@ -1,0 +1,721 @@
+const { getDateRange } = require("../utils/Date");
+const { cdrConnection, reportConnection } = require("../libs/Database");
+const CallProcessed = require("../models/CallProcessed");
+const { Readable } = require("stream");
+// const { finished } = require("stream");
+const { promisify } = require("util");
+const { finished } = require("stream/promises");
+
+// Converter stream.finished para Promise
+const finishedAsync = promisify(finished);
+
+class CallController {
+  /**
+   * Obter ligações recebidas (Entrada) usando SQL bruto
+   */
+  static async getIncomingCalls({ date_start, date_end } = {}) {
+    const { datetime_start, datetime_end } = getDateRange(date_start, date_end);
+
+    const query = `
+          SELECT
+            'INCOMING' AS type,
+            c.uniqueid,
+            c.linkedid,
+            NULL AS queue_id,
+            c.calldate,
+            c.dst AS src,
+            c.src AS dst,
+            c.dst AS extension,
+            CASE WHEN c.disposition = 'ANSWERED' THEN 1 ELSE 0 END AS answered,
+            c.disposition,
+            c.duration,
+            c.billsec
+        FROM cdr_logs c
+        JOIN asterisk.devices AS Device
+            ON Device.id = c.dst COLLATE utf8mb4_unicode_ci
+        WHERE
+            c.dcontext = 'from-did-direct'
+            AND c.dstchannel != ''
+            AND c.lastdata != ''
+            AND LENGTH(c.dst) = LENGTH(Device.id)
+            AND LENGTH(c.src) > LENGTH(Device.id)
+            AND c.calldate BETWEEN :datetime_start AND :datetime_end
+        `;
+
+    const resultsStream = await this.createDataStreamFromSQL(
+      cdrConnection,
+      query,
+      {
+        datetime_start,
+        datetime_end,
+      },
+    );
+
+    return await this.insertIntoTable(resultsStream);
+  }
+
+  /**
+   * Obter ligações realizadas (Saída) usando SQL bruto.
+   *
+   * Query OUTGOING homologada em produção (2026-05-22). Espelha o mesmo SQL canônico de:
+   *   - ez-call-api/App/Model/Call/OutgoingCall.php
+   *   - ez-call-stats/src/Stats.js (dadosChamadasOriginadasPorRamal, como subquery)
+   *
+   * Invariantes que NÃO podem mudar sem re-homologar:
+   *   1. GROUP BY (linkedid, src, dst): uma linha por chamada lógica, não por perna do dial.
+   *   2. JOIN asterisk.devices com COLLATE utf8mb4_unicode_ci (cdr_logs é general_ci → erro 1267).
+   *   3. WHERE linkedid NOT IN (SELECT linkedid FROM cdr_logs WHERE src LIKE 'DISC\_%')
+   *      — exclui chamadas do ez-call-dialer (todas as pernas, não só linha-raiz).
+   *      Filtro `NOT LIKE 'DISC%'` em src foi REMOVIDO em 2026-05-26: era resíduo
+   *      histórico de discador antigo + DISCARD do Asterisk, ambos descontinuados.
+   *   4. LENGTH(src) = LENGTH(Device.id) AND LENGTH(dst) > LENGTH(Device.id)
+   *      (ramal interno discando número externo).
+   *   5. disposition prioriza ANSWERED > BUSY > CONGESTION > NO ANSWER — `answered` depende disso.
+   *   6. duration = TIMESTAMPDIFF wall-clock; billsec = MAX (perna atendida).
+   */
+  static async getOutgoingCalls({ date_start, date_end } = {}) {
+    const { datetime_start, datetime_end } = getDateRange(date_start, date_end);
+
+    const query = `
+            SELECT
+                'OUTGOING' AS type,
+                MIN(c.uniqueid) AS uniqueid,
+                c.linkedid,
+                NULL AS queue_id,
+                MIN(c.calldate) AS calldate,
+                c.src,
+                c.dst,
+                c.src AS extension,
+                CASE
+                    WHEN MAX(CASE WHEN c.disposition = 'ANSWERED' THEN 1 ELSE 0 END) = 1
+                        THEN 1
+                    ELSE 0
+                END AS answered,
+                CASE
+                    WHEN MAX(CASE WHEN c.disposition = 'ANSWERED' THEN 1 ELSE 0 END) = 1
+                        THEN 'ANSWERED'
+                    WHEN MAX(CASE WHEN c.disposition = 'BUSY' THEN 1 ELSE 0 END) = 1
+                        THEN 'BUSY'
+                    WHEN MAX(CASE WHEN c.disposition = 'CONGESTION' THEN 1 ELSE 0 END) = 1
+                        THEN 'CONGESTION'
+                    WHEN MAX(CASE WHEN c.disposition = 'NO ANSWER' THEN 1 ELSE 0 END) = 1
+                        THEN 'NO ANSWER'
+                    ELSE MAX(c.disposition)
+                END AS disposition,
+                TIMESTAMPDIFF(
+                    SECOND,
+                    MIN(c.calldate),
+                    MAX(DATE_ADD(c.calldate, INTERVAL c.duration SECOND))
+                ) AS duration,
+                MAX(c.billsec) AS billsec
+            FROM cdr_logs c
+            JOIN asterisk.devices AS Device
+                ON Device.id = c.src COLLATE utf8mb4_unicode_ci
+            WHERE
+                c.dcontext LIKE 'encaminhamento-%'
+                AND c.calldate BETWEEN :datetime_start AND :datetime_end
+                -- FILTRO DO DIALER (2026-05-26): exclui linkedids cuja linha-raiz tem
+                -- src começando com DISC_ (convenção do ez-call-dialer). Captura TODAS
+                -- as pernas — incluindo a perna 'encaminhamento-local' com src=<ramal>
+                -- que de outro modo apareceria como "outgoing do agente" no relatório.
+                -- Espelha ez-call-api/App/Model/Call/OutgoingCall.php.
+                AND c.linkedid NOT IN (
+                    SELECT linkedid FROM cdr_logs WHERE src LIKE 'DISC\\_%'
+                )
+                AND LENGTH(c.src) = LENGTH(Device.id)
+                AND LENGTH(c.dst) > LENGTH(Device.id)
+            GROUP BY
+                c.linkedid,
+                c.src,
+                c.dst
+        `;
+
+    const resultsStream = await this.createDataStreamFromSQL(
+      cdrConnection,
+      query,
+      {
+        datetime_start,
+        datetime_end,
+      },
+    );
+
+    return await this.insertIntoTable(resultsStream);
+  }
+
+  /**
+   * Obter ligações recebidas em fila (Entrada em Fila) usando SQL bruto
+   * !IMPORTANT: COLLATE utf8mb4_unicode_ci é necessário para evitar o erro 1055
+   */
+  static async getAnsweredCallsInQueue({ date_start, date_end } = {}) {
+    const { datetime_start, datetime_end } = getDateRange(date_start, date_end);
+
+    // D2 (2026-05-26) — espelha mudança em ez-call-api/App/Model/Call/AnsweredInQueueCall.php:
+    //   (1) CTE chamadas_atendidas_fila aceita inbound real (dcontext='ext-queues')
+    //       OU chamadas do dialer (src LIKE 'DISC\_%').
+    //   (2) JOIN cdr_logs r restringe ao dcontext específico da perna do agente
+    //       ('from-queue-exten-internal') em vez de 'from%' — mais preciso.
+    //   (3) LEFT JOIN com perna 'encaminhamento-local' (alias `e`, com e.real_dst =
+    //       MAX(dst)) recupera o número externo discado pelo dialer. Para inbound
+    //       real, e.real_dst é NULL e o COALESCE cai em r.src (número do chamador).
+    const query = `
+    WITH chamadas_atendidas_fila AS (
+        SELECT
+            linkedid,
+            dst AS queue_id,
+            MIN(calldate) AS start_time,
+            MAX(calldate) AS end_time,
+            TIMESTAMPDIFF(
+                SECOND,
+                MIN(calldate),
+                MAX(calldate)
+            ) AS total_call_time,
+            MAX(
+                CASE
+                    WHEN disposition = 'ANSWERED' THEN duration
+                    ELSE 0
+                END
+            ) duration
+        FROM cdr_logs
+        WHERE
+            uniqueid = linkedid
+            AND calldate BETWEEN :datetime_start AND :datetime_end
+            AND lastapp COLLATE utf8mb4_unicode_ci = 'Queue'
+            AND (
+                dcontext COLLATE utf8mb4_unicode_ci = 'ext-queues'
+                OR src LIKE 'DISC\\_%'
+            )
+        -- GROUP BY (linkedid, dst): 1 linha por (chamada, fila destino).
+        -- Quando chamada transborda entre filas (ex: dialer 100→101), gera 2 linhas.
+        -- Espelha groupBy('linkedid','dst') do ez-call-api.
+        GROUP BY
+            linkedid, dst
+    ),
+    encaminhamento AS (
+        SELECT
+            linkedid,
+            MAX(dst) AS real_dst
+        FROM cdr_logs
+        WHERE
+            dcontext COLLATE utf8mb4_unicode_ci = 'encaminhamento-local'
+            AND calldate BETWEEN :datetime_start AND :datetime_end
+        GROUP BY linkedid
+    )
+      SELECT
+          'ANSWEREDINQUEUE' as type,
+          r.uniqueid,
+          r.linkedid,
+          f.queue_id,
+          f.start_time as calldate,
+          r.dst as src,
+          COALESCE(e.real_dst, r.src) as dst,
+          r.dst as extension,
+          '1' as answered,
+          'ANSWERED' as disposition,
+          SUM(
+              f.duration + f.total_call_time
+          ) as duration,
+          SUM(
+              CASE
+                  WHEN disposition = 'ANSWERED' THEN billsec
+                  ELSE 0
+              END
+          ) billsec
+      FROM
+          chamadas_atendidas_fila f
+          JOIN cdr_logs r ON f.linkedid = r.linkedid
+          LEFT JOIN encaminhamento e ON e.linkedid = f.linkedid
+      WHERE
+          r.dcontext COLLATE utf8mb4_unicode_ci = 'from-queue-exten-internal'
+          AND r.disposition = 'ANSWERED'
+          AND r.calldate BETWEEN :datetime_start AND :datetime_end
+      -- GROUP BY granular: 1 linha por (linkedid, queue_id) — quando uma chamada
+      -- transborda entre filas (ex: fila 100→101) deve gerar 2 linhas no relatório,
+      -- não 1. Espelha o GROUP BY do ez-call-api (AnsweredInQueueCall.php).
+      GROUP BY
+          f.linkedid, f.queue_id, f.start_time, r.src, r.dst, e.real_dst`;
+
+    const resultsStream = await this.createDataStreamFromSQL(
+      cdrConnection,
+      query,
+      {
+        datetime_start,
+        datetime_end,
+      },
+    );
+    return await this.insertIntoTable(resultsStream);
+  }
+
+  /**
+   * Obter ligações abandonadas em fila (Abandonada em Fila) usando SQL bruto
+   */
+  static async getAbandonedCallsInQueue({ date_start, date_end } = {}) {
+    const { datetime_start, datetime_end } = getDateRange(date_start, date_end);
+
+    // D3 (2026-05-26) — espelha mudança em ez-call-api/App/Model/Call/AbandonedInQueueCall.php:
+    //   (1) Critério antigo `cr.src = cd.src` no NOT EXISTS era frágil para chamadas do
+    //       dialer (todas as pernas têm o MESMO src = marcador DISC_<campaign>). Substituído
+    //       por `cr.dcontext = 'from-queue-exten-internal'` — casa atendimento pelo contexto
+    //       específico da perna do agente, consistente para inbound real E dialer.
+    //   (2) LEFT JOIN com encaminhamento-local (e.real_dst) recupera o número externo
+    //       discado pelo dialer; COALESCE(e.real_dst, no_answered_calls.src) cai no src
+    //       (número do chamador inbound) quando a perna do dialer não existe.
+    const query = `
+            WITH call_durations AS (
+                SELECT
+                    uniqueid,
+                    linkedid,
+                    src,
+                    dst AS queue_id,
+                    MIN(calldate) AS start_time,
+                    MAX(calldate + INTERVAL duration SECOND) AS end_time,
+                    SUM(duration) AS total_duration
+                FROM cdr_logs
+                WHERE
+                    lastapp = 'Queue'
+                    AND calldate BETWEEN :datetime_start AND :datetime_end
+                GROUP BY linkedid, dst, src
+            ),
+            no_answered_calls AS (
+                SELECT
+                    cd.src,
+                    cd.uniqueid,
+                    cd.linkedid,
+                    cd.queue_id,
+                    cd.start_time AS calldate,
+                    TIMESTAMPDIFF(SECOND, cd.start_time, cd.end_time) AS duration
+                FROM call_durations cd
+                WHERE
+                    NOT EXISTS (
+                        SELECT 1
+                        FROM cdr_logs cr
+                        WHERE
+                            cr.linkedid = cd.linkedid
+                            -- CRITÉRIO ROBUSTO (2026-05-26): casa atendimento pelo
+                            -- dcontext específico da perna do agente. Substituiu
+                            -- 'cr.src = cd.src' (frágil em chamadas do dialer).
+                            AND cr.dcontext COLLATE utf8mb4_unicode_ci = 'from-queue-exten-internal'
+                            AND cr.lastapp = 'Dial'
+                            AND cr.disposition = 'ANSWERED'
+                            AND cr.calldate BETWEEN :datetime_start AND :datetime_end
+                    )
+            ),
+            encaminhamento AS (
+                SELECT
+                    linkedid,
+                    MAX(dst) AS real_dst
+                FROM cdr_logs
+                WHERE
+                    dcontext COLLATE utf8mb4_unicode_ci = 'encaminhamento-local'
+                    AND calldate BETWEEN :datetime_start AND :datetime_end
+                GROUP BY linkedid
+            )
+            SELECT
+                'ABANDONEDINQUEUE' AS type,
+                n.uniqueid,
+                n.linkedid,
+                n.queue_id,
+                n.calldate,
+                NULL AS src,
+                COALESCE(e.real_dst, n.src) AS dst,
+                NULL AS extension,
+                0 AS answered,
+                'NO ANSWER' AS disposition,
+                n.duration,
+                0 AS billsec
+            FROM no_answered_calls n
+            LEFT JOIN encaminhamento e ON e.linkedid = n.linkedid
+            WHERE n.calldate BETWEEN :datetime_start AND :datetime_end
+            ORDER BY n.queue_id
+        `;
+
+    const resultsStream = await this.createDataStreamFromSQL(
+      cdrConnection,
+      query,
+      {
+        datetime_start,
+        datetime_end,
+      },
+    );
+    return await this.insertIntoTable(resultsStream);
+  }
+
+  /**
+   * Obter ligações de fila (atendidas + abandonadas) em uma única passada.
+   *
+   * Equivalente combinado de `getAnsweredCallsInQueue` + `getAbandonedCallsInQueue`:
+   * a query une via `UNION ALL` ambos os tipos (`ANSWEREDINQUEUE` e `ABANDONEDINQUEUE`)
+   * e cada linha já carrega seu próprio `type`. `insertIntoTable` grava `call.type`
+   * (vindo da row) em `call_processed`, então o resultado é idêntico ao que se obteria
+   * chamando os dois métodos separadamente.
+   *
+   * !IMPORTANT: Não chamar este método junto com `getAnsweredCallsInQueue` ou
+   * `getAbandonedCallsInQueue` para a mesma data — duplicaria registros.
+   *
+   * !IMPORTANT: COLLATE utf8mb4_unicode_ci nas comparações de `lastapp`/`dcontext` é
+   * necessário pelo mesmo motivo dos demais métodos (erro 1267 cross-collation).
+   *
+   * !DIVERGÊNCIA (2026-05-26): este método NÃO foi atualizado junto com
+   * `getAnsweredCallsInQueue` (D2) nem `getAbandonedCallsInQueue` (D3) — usa
+   * critérios antigos (`dcontext='ext-queues'` puro, sem JOIN com
+   * `encaminhamento-local`; `cr.src = cd.src` no NOT EXISTS, frágil para dialer).
+   * O pipeline diário (src/index.js) chama os 2 métodos individuais, não este
+   * combinado, então a divergência não afeta produção. Se for ativar este método,
+   * espelhar as mudanças dos individuais antes.
+   */
+  static async getQueueCalls({ date_start, date_end } = {}) {
+    const { datetime_start, datetime_end } = getDateRange(date_start, date_end);
+
+    const query = `
+            WITH call_durations AS (
+                SELECT
+                    MIN(c.uniqueid) AS uniqueid,
+                    c.linkedid,
+                    c.src,
+                    c.dst AS queue_id,
+                    MIN(c.calldate) AS start_time,
+                    MAX(c.calldate + INTERVAL c.duration SECOND) AS end_time,
+                    SUM(c.duration) AS total_duration
+                FROM cdr_logs c
+                WHERE
+                    c.lastapp = 'Queue'
+                    AND c.calldate BETWEEN :datetime_start AND :datetime_end
+                GROUP BY
+                    c.linkedid,
+                    c.dst,
+                    c.src
+            ),
+            no_answered_calls AS (
+                SELECT
+                    cd.src,
+                    cd.uniqueid,
+                    cd.linkedid,
+                    cd.queue_id,
+                    cd.start_time AS calldate,
+                    TIMESTAMPDIFF(SECOND, cd.start_time, cd.end_time) AS duration
+                FROM call_durations cd
+                WHERE NOT EXISTS (
+                    SELECT 1
+                    FROM cdr_logs cr
+                    WHERE
+                        cr.linkedid = cd.linkedid
+                        AND cr.src = cd.src
+                        AND cr.lastapp = 'Dial'
+                        AND cr.disposition = 'ANSWERED'
+                        AND cr.calldate BETWEEN :datetime_start AND :datetime_end
+                )
+            ),
+            chamadas_atendidas_fila AS (
+                SELECT
+                    c.linkedid,
+                    c.dst AS queue_id,
+                    MIN(c.calldate) AS start_time,
+                    MAX(c.calldate) AS end_time,
+                    TIMESTAMPDIFF(
+                        SECOND,
+                        MIN(c.calldate),
+                        MAX(c.calldate)
+                    ) AS total_call_time,
+                    MAX(
+                        CASE
+                            WHEN c.disposition = 'ANSWERED' THEN c.duration
+                            ELSE 0
+                        END
+                    ) AS duration
+                FROM cdr_logs c
+                WHERE
+                    c.uniqueid = c.linkedid
+                    AND c.calldate BETWEEN :datetime_start AND :datetime_end
+                    AND c.lastapp COLLATE utf8mb4_unicode_ci = 'Queue'
+                    AND c.dcontext COLLATE utf8mb4_unicode_ci = 'ext-queues'
+                GROUP BY
+                    c.linkedid,
+                    c.dst
+            ),
+            answered_in_queue AS (
+                SELECT
+                    'ANSWEREDINQUEUE' AS type,
+                    MIN(r.uniqueid) AS uniqueid,
+                    r.linkedid,
+                    f.queue_id,
+                    f.start_time AS calldate,
+                    MAX(r.dst) AS src,
+                    MAX(r.src) AS dst,
+                    MAX(r.dst) AS extension,
+                    1 AS answered,
+                    'ANSWERED' AS disposition,
+                    MAX(f.duration + f.total_call_time) AS duration,
+                    SUM(
+                        CASE
+                            WHEN r.disposition = 'ANSWERED' THEN r.billsec
+                            ELSE 0
+                        END
+                    ) AS billsec
+                FROM chamadas_atendidas_fila f
+                JOIN cdr_logs r
+                    ON r.linkedid = f.linkedid
+                WHERE
+                    r.dcontext LIKE 'from%'
+                    AND r.disposition = 'ANSWERED'
+                    AND r.calldate BETWEEN :datetime_start AND :datetime_end
+                GROUP BY
+                    r.linkedid,
+                    f.queue_id,
+                    f.start_time
+            ),
+            abandoned_in_queue AS (
+                SELECT
+                    'ABANDONEDINQUEUE' AS type,
+                    n.uniqueid,
+                    n.linkedid,
+                    n.queue_id,
+                    n.calldate,
+                    NULL AS src,
+                    n.src AS dst,
+                    NULL AS extension,
+                    0 AS answered,
+                    'NO ANSWER' AS disposition,
+                    n.duration,
+                    0 AS billsec
+                FROM no_answered_calls n
+                WHERE
+                    n.calldate BETWEEN :datetime_start AND :datetime_end
+            )
+            SELECT
+                type, uniqueid, linkedid, queue_id, calldate,
+                src, dst, extension, answered, disposition, duration, billsec
+            FROM answered_in_queue
+            UNION ALL
+            SELECT
+                type, uniqueid, linkedid, queue_id, calldate,
+                src, dst, extension, answered, disposition, duration, billsec
+            FROM abandoned_in_queue
+            ORDER BY queue_id, calldate, type
+        `;
+
+    const resultsStream = await this.createDataStreamFromSQL(
+      cdrConnection,
+      query,
+      {
+        datetime_start,
+        datetime_end,
+      },
+    );
+    return await this.insertIntoTable(resultsStream);
+  }
+
+  /**
+   * Obter ligações internas recebidas (Interna [E]ntrada) usando SQL bruto
+   */
+  static async getInternalInCalls({ date_start, date_end } = {}) {
+    const { datetime_start, datetime_end } = getDateRange(date_start, date_end);
+
+    const query = `
+            SELECT
+              'INTERNALIN' AS type,
+              c.uniqueid,
+              c.linkedid,
+              NULL AS queue_id,
+              c.calldate,
+              c.dst AS src,
+              c.src AS dst,
+              c.dst AS extension,
+              CASE WHEN c.disposition = 'ANSWERED' THEN 1 ELSE 0 END AS answered,
+              c.disposition,
+              c.duration,
+              c.billsec
+          FROM cdr_logs c
+          WHERE
+              -- COLLATE utf8mb4_unicode_ci necessário: cdr_logs e asterisk.devices possuem collations diferentes (erro 1267)
+              dst COLLATE utf8mb4_unicode_ci IN (SELECT id FROM asterisk.devices)
+              AND LENGTH(c.dst) = LENGTH(c.src)
+              AND c.channel LIKE 'SIP%'
+              AND c.linkedid = c.uniqueid
+              AND c.calldate BETWEEN :datetime_start AND :datetime_end
+        `;
+
+    const resultsStream = await this.createDataStreamFromSQL(
+      cdrConnection,
+      query,
+      {
+        datetime_start,
+        datetime_end,
+      },
+    );
+    return await this.insertIntoTable(resultsStream);
+  }
+
+  /**
+   * Obter ligações internas realizadas (Interna [S]aída) usando SQL bruto
+   */
+  static async getInternalOutCalls({ date_start, date_end } = {}) {
+    const { datetime_start, datetime_end } = getDateRange(date_start, date_end);
+
+    const query = `
+            SELECT
+                'INTERNALOUT' AS type,
+                uniqueid,
+                linkedid,
+                NULL AS queue_id,
+                calldate,
+                src,
+                dst,
+                src AS extension,
+                CASE WHEN disposition = 'ANSWERED' THEN 1 ELSE 0 END AS answered,
+                disposition,
+                duration,
+                billsec
+            FROM cdr_logs
+            WHERE
+                -- COLLATE utf8mb4_unicode_ci necessário: cdr_logs e asterisk.devices possuem collations diferentes (erro 1267)
+                dst COLLATE utf8mb4_unicode_ci IN (SELECT id FROM asterisk.devices)
+                AND LENGTH(dst) = LENGTH(src)
+                AND channel LIKE 'SIP%'
+                AND linkedid = uniqueid
+                AND calldate BETWEEN :datetime_start AND :datetime_end
+        `;
+
+    const resultsStream = await this.createDataStreamFromSQL(
+      cdrConnection,
+      query,
+      {
+        datetime_start,
+        datetime_end,
+      },
+    );
+    return await this.insertIntoTable(resultsStream);
+  }
+
+  /**
+   * Pagina uma SELECT em batches de `batchSize` linhas e expõe os resultados via Readable (objectMode).
+   *
+   * NÃO é streaming real do MySQL — cada página é uma query separada (`LIMIT/OFFSET`) cujo resultado
+   * é materializado em memória antes de ser empurrado para o Readable. Para volumes baixos (caso atual:
+   * < 1000 linhas/dia por método) o resultado cabe em uma única página e o custo é equivalente a uma
+   * query simples. Para volumes muito altos (> ~5000 linhas/dia), considerar:
+   *   - aumentar `batchSize` para reduzir nº de páginas (queries com CTE pagam o custo da CTE por página);
+   *   - ou migrar para cursor real do mysql2 (`connection.query(...).stream()`).
+   *
+   * @param {Sequelize} db - Instância do Sequelize para o banco de dados específico.
+   * @param {string} query - A string de consulta SQL.
+   * @param {object} replacements - Parâmetros de substituição para a consulta SQL.
+   * @param {number} batchSize - Tamanho do lote de registros a serem processados.
+   * @returns {Readable} - Stream de dados dos registros.
+   */
+  static async createDataStreamFromSQL(
+    db,
+    query,
+    replacements,
+    batchSize = 1000,
+  ) {
+    let offset = 0;
+    const resultStream = new Readable({
+      objectMode: true,
+      read() {},
+    });
+
+    try {
+      while (true) {
+        const batchQuery = `${query} LIMIT :batchSize OFFSET :offset`;
+        const results = await db.query(batchQuery, {
+          replacements: { ...replacements, batchSize, offset },
+          type: db.QueryTypes.SELECT,
+        });
+
+        if (results.length === 0) break;
+
+        results.forEach((record) => resultStream.push(record));
+        offset += batchSize;
+      }
+
+      resultStream.push(null); // Indica o fim do stream
+    } catch (error) {
+      resultStream.destroy(error); // Destroi o stream em caso de erro
+    }
+
+    return resultStream;
+  }
+
+  /**
+   * Método genérico para inserir registros em uma tabela de destino
+   * @param {Readable} resultsStream - Stream de resultados da consulta.
+   */
+
+  /**
+   * Método genérico para inserir registros em uma tabela de destino
+   * @param {Readable} resultsStream - Stream de resultados da consulta.
+   */
+
+  static async insertIntoTable(resultsStream) {
+    // Transação na reportConnection: CallProcessed (modelo destino) é definido em reportConnection.
+    // Misturar transação de uma conexão com modelo de outra faz o Sequelize ignorar silenciosamente
+    // a transação — bulkCreate pode falhar sem propagar erro e rollback não reverte nada.
+    const transaction = await reportConnection.transaction();
+    const batchSize = 1000; // Tamanho do lote para inserção
+    let batch = [];
+    let totalInsertedRecords = 0; // Variável para contar os registros inseridos
+
+    // Função para inserir um lote e atualizar contadores
+    const insertBatch = async () => {
+      if (batch.length > 0) {
+        await CallProcessed.bulkCreate(batch, { transaction });
+        totalInsertedRecords += batch.length; // Atualiza o contador de registros inseridos
+        batch = [];
+      }
+    };
+
+    return new Promise((resolve, reject) => {
+      resultsStream.on("data", async (call) => {
+        const formattedCall = {
+          type: call.type,
+          uniqueid: call.uniqueid,
+          linkedid: call.linkedid,
+          queue_id: call.queue_id || null,
+          calldate: call.calldate,
+          src: call.src,
+          dst: call.dst,
+          extension: call.extension,
+          answered: call.answered,
+          disposition: call.disposition,
+          duration: call.duration,
+          billsec: call.billsec,
+        };
+
+        batch.push(formattedCall);
+
+        // Inserir lote se atingir o tamanho especificado
+        if (batch.length >= batchSize) {
+          resultsStream.pause(); // Pausar o stream enquanto inserimos o lote
+          try {
+            await insertBatch();
+            resultsStream.resume(); // Retomar o stream após a inserção
+          } catch (error) {
+            await transaction.rollback();
+            resultsStream.destroy(error); // Encerrar o stream em caso de erro
+            reject(error);
+          }
+        }
+      });
+
+      resultsStream.on("end", async () => {
+        try {
+          // Inserir qualquer lote restante
+          await insertBatch();
+          await transaction.commit();
+          resolve(totalInsertedRecords);
+        } catch (error) {
+          await transaction.rollback();
+          reject(error);
+        }
+      });
+
+      resultsStream.on("error", async (error) => {
+        if (transaction) {
+          await transaction.rollback();
+        }
+        reject(error);
+      });
+    });
+  }
+}
+
+module.exports = CallController;

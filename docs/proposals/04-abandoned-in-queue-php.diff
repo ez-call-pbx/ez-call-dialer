@@ -1,0 +1,107 @@
+## Proposta 04 — `AbandonedInQueueCall.php`: robustecer detecção de abandono
+
+### Contexto
+
+Query atual usa `NOT EXISTS (cr.linkedid = cd.linkedid AND cr.src = cd.src AND cr.lastapp = 'Dial' AND cr.disposition = 'ANSWERED')`
+para excluir chamadas que foram atendidas em algum momento (e portanto não são abandono).
+
+O critério `cr.src = cd.src` é frágil:
+- Em **chamadas do dialer**: todas as pernas têm o MESMO `src` (`DISC_<id>` ou `TESTE_XXX`).
+  A junção casa por src acidentalmente (DISC_xxx na perna Queue casa com DISC_xxx na
+  perna Dial), gerando resultado dependente do conteúdo das pernas internas.
+- Em **inbound real**: `src` da perna Queue (`34991922846`) é diferente do `src` da
+  perna Dial do agente (`34991922846` também — propagado pela fila). A junção funciona.
+
+O critério é correto **por acidente** para inbound real, e instável para dialer.
+
+### Mudança
+
+Substituir `cr.src = cd.src` por restrição de `dcontext` específico onde o agente
+atende: `cr.dcontext = 'from-queue-exten-internal'`. Funciona consistentemente para
+ambos os tipos (inbound real e dialer).
+
+### Diff
+
+```diff
+--- a/ez-call-api/App/Model/Call/AbandonedInQueueCall.php
++++ b/ez-call-api/App/Model/Call/AbandonedInQueueCall.php
+@@ -28,7 +28,12 @@ class AbandonedInQueueCall extends ExtendedAsteriskCall
+     'queue_id' => 'queue_id',
+     'calldate' => 'calldate',
+     'src' => "NULL AS src",
+-    'dst' => 'src as dst',
++    // Em chamadas do dialer, `src` da linha-raiz é 'DISC_<id>', não o número discado.
++    // Recupera-se via subquery correlacionada na perna `encaminhamento-local`.
++    // Para inbound real, fallback é o próprio `src` (que JÁ é o número externo).
++    'dst' => "(CASE WHEN src LIKE 'DISC\\_%' "
++           . "THEN (SELECT MAX(dst) FROM cdr_logs WHERE linkedid = no_answered_calls.linkedid AND dcontext = 'encaminhamento-local') "
++           . "ELSE src END) AS dst",
+     'extension' => 'NULL as extension',
+     'answered' => "0 AS answered",
+     'disposition' => "'NO ANSWER' AS disposition",
+@@ -100,11 +105,15 @@ class AbandonedInQueueCall extends ExtendedAsteriskCall
+       ->whereNotExists(function ($query) use ($datetime_start, $datetime_end) {
+         $query->select(DB::raw(1))
+           ->from('cdr_logs as cr')
+           ->whereRaw('cr.linkedid = cd.linkedid')
+-          ->whereRaw('cr.src = cd.src')
++          // ROBUSTECE: era `cr.src = cd.src` (frágil; em chamadas do dialer, todas as
++          // pernas têm o mesmo src=DISC_<id>, e a junção casava acidentalmente).
++          // Agora restringe ao dcontext específico onde o agente efetivamente atende —
++          // funciona consistentemente para inbound real E chamadas do dialer.
++          ->where('cr.dcontext', 'from-queue-exten-internal')
+           ->where('cr.lastapp', 'Dial')
+           ->where('cr.disposition', 'ANSWERED')
+           ->whereBetween('cr.calldate', [$datetime_start, $datetime_end]);
+       });
+```
+
+### Validação pós-aplicação
+
+**Cenário 1 — inbound real abandonada:**
+```sql
+-- Cliente entrou na fila, ninguém atendeu, ele desistiu
+linkedid: 1779799055.35XXX
+- linha Queue (uniqueid=linkedid, src=cliente_num, lastapp=Queue, dcontext=ext-queues, disposition=NO ANSWER)
+- linha Dial agente (src=cliente_num, lastapp=Dial, dcontext=from-queue-exten-internal, disposition=NO ANSWER)
+
+Critério antigo: NOT EXISTS (src=cliente AND lastapp=Dial AND ANSWERED) → TRUE → entra como abandono ✓
+Critério novo:  NOT EXISTS (dcontext=from-queue-exten-internal AND lastapp=Dial AND ANSWERED) → TRUE → entra como abandono ✓
+```
+
+**Cenário 2 — chamada do dialer NÃO atendida:**
+```sql
+linkedid: 1779798401.35053 (todas as 4 tentativas falharam)
+- linha Queue (src=DISC_xxx, lastapp=Queue, dcontext=from-internal, disposition=NO ANSWER)
+- linhas Dial agente (src=DISC_xxx, lastapp=Dial, dcontext=from-queue-exten-internal, disposition=NO ANSWER)
+
+Critério antigo: NOT EXISTS (src=DISC_xxx AND lastapp=Dial AND ANSWERED) → TRUE → entra ✓
+Critério novo:  NOT EXISTS (dcontext=from-queue-exten-internal AND lastapp=Dial AND ANSWERED) → TRUE → entra ✓
+```
+
+**Cenário 3 — chamada do dialer atendida:**
+```sql
+linkedid: 1779798543.35150
+- linha Queue (src=DISC_xxx, dcontext=from-internal, disposition=ANSWERED)
+- linha Dial agente (src=DISC_xxx, dcontext=from-queue-exten-internal, disposition=ANSWERED)
+
+Critério antigo: NOT EXISTS (...) → FALSE → NÃO entra ✓
+Critério novo:  NOT EXISTS (...) → FALSE → NÃO entra ✓
+```
+
+Os 3 cenários produzem resultado **idêntico** entre critério antigo e novo, mas o
+novo é **explícito** sobre o que considera "atendimento real" (linha de agente
+atendendo via fila), eliminando o acidente semântico do `src=src`.
+
+### Risco
+
+- **Baixo**. O dcontext `from-queue-exten-internal` é convenção do FreePBX/Asterisk
+  para qualquer chamada que sai da fila para um agente — inbound real e dialer
+  ambos passam por aqui.
+- A sub-query correlacionada do `dst` é mais cara — adiciona uma query por linha de
+  resultado. Para abandonadas (que tipicamente são <5% do volume) o impacto é
+  pequeno. Se virar problema, mover para LEFT JOIN.
+
+### Dependências
+
+- **Requer proposta 01 aplicada primeiro** (trigger sem filtro DISC).

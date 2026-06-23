@@ -1,0 +1,31 @@
+{
+  "name": "ez-call-dialer",
+  "version": "0.1.0",
+  "description": "Serviço de discagem automática: conecta no AMI, escuta Redis Stream/Pub-Sub do ami-events e usa MySQL via Sequelize. Estágio 1: apenas observa.",
+  "main": "index.js",
+  "scripts": {
+    "start": "node index.js",
+    "dev": "nodemon index.js",
+    "start:local": "DOTENV_CONFIG_PATH=.env.local node -r dotenv/config index.js",
+    "dev:local": "DOTENV_CONFIG_PATH=.env.local nodemon -r dotenv/config index.js",
+    "monitor": "node bin/monitor.js",
+    "monitor:local": "DOTENV_CONFIG_PATH=.env.local node -r dotenv/config bin/monitor.js",
+    "monitor:container": "DOTENV_CONFIG_PATH=.env.monitor node -r dotenv/config bin/monitor.js",
+    "test": "node --test"
+  },
+  "dependencies": {
+    "asterisk-manager": "^0.2.0",
+    "blessed": "^0.1.81",
+    "bull": "^4.16.5",
+    "express": "^4.22.2",
+    "moment-timezone": "^0.5.46",
+    "mysql2": "^3.11.4",
+    "redis": "^4.6.0",
+    "sequelize": "^6.37.5",
+    "umzug": "^3.8.3"
+  },
+  "devDependencies": {
+    "dotenv": "^16.4.5",
+    "nodemon": "^3.1.7"
+  }
+}

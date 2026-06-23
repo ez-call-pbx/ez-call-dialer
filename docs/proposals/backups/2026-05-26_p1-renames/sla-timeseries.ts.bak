@@ -1,0 +1,333 @@
+/**
+ * Special handler — SLA timeseries
+ *
+ * Endpoint `/queues/reports/historic/sla/timeseries/` é singleton (não-paginado)
+ * com shape custom `{queue, bucket, range, data: SlaTimeseriesPoint[]}`. Não
+ * cabe no CRUD genérico do presentationClient — handler dedicado.
+ *
+ * Gera 1 ponto por dia/semana/mês com a **mesma fórmula canônica do backend**
+ * (espelha `ReportQueueController::slaTimeseries`):
+ *   SLA = (answered_10 + answered_20) / (total - abandoned_10) * 100
+ *
+ * Determinismo: seed derivado de `queue_id + bucket_iso`. Mesmo (fila, dia)
+ * sempre devolve os mesmos números — refetches são estáveis.
+ *
+ * @module lib/presentation/handlers/sla-timeseries
+ */
+
+import type { ApiResponse } from "@/lib/api/base";
+import type {
+  SlaTimeseriesBucket,
+  SlaTimeseriesPoint,
+  SlaTimeseriesResponse,
+} from "@/types/queues";
+import { makeRng, intBetween } from "../factories/common";
+
+const BASE_PATH = "/queues/reports/historic/sla/timeseries";
+
+// Mantém em sincronia visual com o `QUEUE_NAMES` do factory de SLA agregado.
+// Não importei direto pra não criar acoplamento — fila desconhecida
+// devolve nome genérico (espelha o que o backend faria).
+const QUEUE_NAMES: Record<string, string> = {
+  "5001": "Cobrança Master",
+  "5002": "Vendas Outbound",
+  "5003": "Atendimento Premium",
+  "5004": "Pesquisa NPS",
+  "5005": "Suporte L1",
+  "5006": "Suporte L2",
+  "5007": "Retenção",
+  "5008": "Upgrade",
+  "5009": "Reativação",
+  "5010": "SAC Especializado",
+};
+
+/**
+ * Seed estável por (queue, bucket). Hash simples para evitar colisão entre
+ * filas vizinhas (5001 + dia X ≠ 5002 + dia X).
+ */
+function seedFor(queueId: string, bucketIso: string): number {
+  let h = 5381;
+  const s = `${queueId}|${bucketIso}`;
+  for (let i = 0; i < s.length; i++) {
+    h = ((h << 5) + h + s.charCodeAt(i)) | 0;
+  }
+  return Math.abs(h);
+}
+
+function round2(v: number): number {
+  return Math.round(v * 100) / 100;
+}
+
+/**
+ * Dados brutos de UM dia da fila — sem percentuais. Os percentuais sempre
+ * são derivados POR BUCKET (dia, semana ou mês) somando dias subjacentes
+ * primeiro. Isso replica como o backend agrega (`SUM(...) / SUM(...)`)
+ * e suaviza naturalmente a curva semanal/mensal.
+ */
+interface DailyTotals {
+  total_calls: number;
+  total_answered: number;
+  total_abandoned: number;
+  answered_upto_10: number;
+  answered_upto_20: number;
+  abandoned_upto_10: number;
+  abandoned_upto_20: number;
+  abandoned_upto_30: number;
+}
+
+function generateDailyTotals(queueId: string, dayIso: string): DailyTotals {
+  const rng = makeRng(seedFor(queueId, dayIso));
+
+  const totalCalls = intBetween(rng, 40, 250);
+  // Taxa de atendimento varia 60-90% — abaixo disso parece "fila quebrada".
+  const answeredTotal = Math.floor(totalCalls * (0.6 + rng() * 0.3));
+  const abandonedTotal = totalCalls - answeredTotal;
+
+  // Distribuição realista: maioria das atendidas resolve rápido,
+  // abandonos concentram em <20s (cliente desiste cedo).
+  // - 70% das atendidas em até 20s (pontos que contam para SLA)
+  // - 50% dos abandonos em até 10s (filtrados do denominador)
+  const a10 = Math.floor(answeredTotal * (0.3 + rng() * 0.2)); // 30-50%
+  const a20 = Math.floor(answeredTotal * (0.2 + rng() * 0.15)); // 20-35%
+  const ab10 = Math.floor(abandonedTotal * (0.3 + rng() * 0.25)); // 30-55%
+  const ab20 = Math.floor(abandonedTotal * (0.15 + rng() * 0.15)); // 15-30%
+  const ab30 = Math.floor(abandonedTotal * (0.1 + rng() * 0.1)); // 10-20%
+
+  return {
+    total_calls: totalCalls,
+    total_answered: answeredTotal,
+    total_abandoned: abandonedTotal,
+    answered_upto_10: a10,
+    answered_upto_20: a20,
+    abandoned_upto_10: ab10,
+    abandoned_upto_20: ab20,
+    abandoned_upto_30: ab30,
+  };
+}
+
+/** Soma N DailyTotals em 1 totals agregado. */
+function sumDays(days: DailyTotals[]): DailyTotals {
+  const zero: DailyTotals = {
+    total_calls: 0,
+    total_answered: 0,
+    total_abandoned: 0,
+    answered_upto_10: 0,
+    answered_upto_20: 0,
+    abandoned_upto_10: 0,
+    abandoned_upto_20: 0,
+    abandoned_upto_30: 0,
+  };
+  return days.reduce(
+    (acc, d) => ({
+      total_calls: acc.total_calls + d.total_calls,
+      total_answered: acc.total_answered + d.total_answered,
+      total_abandoned: acc.total_abandoned + d.total_abandoned,
+      answered_upto_10: acc.answered_upto_10 + d.answered_upto_10,
+      answered_upto_20: acc.answered_upto_20 + d.answered_upto_20,
+      abandoned_upto_10: acc.abandoned_upto_10 + d.abandoned_upto_10,
+      abandoned_upto_20: acc.abandoned_upto_20 + d.abandoned_upto_20,
+      abandoned_upto_30: acc.abandoned_upto_30 + d.abandoned_upto_30,
+    }),
+    zero,
+  );
+}
+
+/**
+ * Converte totals agregados em SlaTimeseriesPoint aplicando a fórmula
+ * canônica do backend — mesma lógica que `ReportQueueController::slaTimeseries`
+ * faz em SQL com SUM/ROUND.
+ */
+function pointFromTotals(
+  bucketIso: string,
+  totals: DailyTotals,
+): SlaTimeseriesPoint {
+  const slaDenom = totals.total_calls - totals.abandoned_upto_10;
+  const sla =
+    slaDenom > 0
+      ? round2(
+          ((totals.answered_upto_10 + totals.answered_upto_20) / slaDenom) *
+            100,
+        )
+      : 0;
+
+  const perAbandonUpto20 =
+    totals.total_abandoned > 0
+      ? round2(
+          ((totals.abandoned_upto_10 + totals.abandoned_upto_20) /
+            totals.total_abandoned) *
+            100,
+        )
+      : 0;
+  const perAbandonUpto30 =
+    totals.total_abandoned > 0
+      ? round2(
+          ((totals.abandoned_upto_10 +
+            totals.abandoned_upto_20 +
+            totals.abandoned_upto_30) /
+            totals.total_abandoned) *
+            100,
+        )
+      : 0;
+  const perAbandon =
+    totals.total_calls > 0
+      ? round2((totals.total_abandoned / totals.total_calls) * 100)
+      : 0;
+
+  return {
+    bucket: bucketIso,
+    total_calls: totals.total_calls,
+    total_answered: totals.total_answered,
+    total_abandoned: totals.total_abandoned,
+    per_abandon_upto_20: perAbandonUpto20,
+    per_abandon_upto_30: perAbandonUpto30,
+    per_abandon: perAbandon,
+    sla,
+  };
+}
+
+// ─── Bucket math ────────────────────────────────────────────────────────────
+
+function parseIso(d: string): Date {
+  const [y, m, day] = d.split("-").map(Number);
+  return new Date(Date.UTC(y, m - 1, day));
+}
+
+function fmtIso(d: Date): string {
+  return d.toISOString().slice(0, 10);
+}
+
+function diffDaysIso(start: string, end: string): number {
+  return Math.floor(
+    (parseIso(end).getTime() - parseIso(start).getTime()) / 86400000,
+  );
+}
+
+function autoBucket(start: string, end: string): SlaTimeseriesBucket {
+  const days = diffDaysIso(start, end);
+  if (days <= 31) return "day";
+  if (days <= 90) return "week";
+  return "month";
+}
+
+/**
+ * Lista os buckets cobrindo [start, end] inclusivo. Cada bucket vem com
+ * a lista de dias ISO que o compõem — o handler soma esses dias para
+ * derivar os percentuais (paridade com `SUM(...)` do MySQL).
+ */
+function listBuckets(
+  start: string,
+  end: string,
+  bucket: SlaTimeseriesBucket,
+): { iso: string; days: string[] }[] {
+  const startD = parseIso(start);
+  const endD = parseIso(end);
+
+  // Lista de todos os dias do range — base comum para qualquer agregação.
+  const allDays: string[] = [];
+  for (
+    let d = new Date(startD);
+    d.getTime() <= endD.getTime();
+    d.setUTCDate(d.getUTCDate() + 1)
+  ) {
+    allDays.push(fmtIso(d));
+  }
+
+  if (bucket === "day") {
+    return allDays.map((iso) => ({ iso, days: [iso] }));
+  }
+
+  if (bucket === "week") {
+    // Agrupa por segunda-feira da semana ISO (WEEKDAY 0=segunda no MySQL).
+    const byWeek = new Map<string, string[]>();
+    for (const dayIso of allDays) {
+      const d = parseIso(dayIso);
+      const weekday = (d.getUTCDay() + 6) % 7;
+      const monday = new Date(d);
+      monday.setUTCDate(monday.getUTCDate() - weekday);
+      const key = fmtIso(monday);
+      const arr = byWeek.get(key) ?? [];
+      arr.push(dayIso);
+      byWeek.set(key, arr);
+    }
+    return Array.from(byWeek.entries())
+      .sort(([a], [b]) => a.localeCompare(b))
+      .map(([iso, days]) => ({ iso, days }));
+  }
+
+  // month — agrupa pelo dia 1 do mês.
+  const byMonth = new Map<string, string[]>();
+  for (const dayIso of allDays) {
+    const key = `${dayIso.slice(0, 7)}-01`;
+    const arr = byMonth.get(key) ?? [];
+    arr.push(dayIso);
+    byMonth.set(key, arr);
+  }
+  return Array.from(byMonth.entries())
+    .sort(([a], [b]) => a.localeCompare(b))
+    .map(([iso, days]) => ({ iso, days }));
+}
+
+// ─── Handler ────────────────────────────────────────────────────────────────
+
+export async function handleSlaTimeseriesGet<T>(
+  path: string,
+): Promise<ApiResponse<T> | null> {
+  const [pure, queryStr] = path.split("?");
+  const clean = pure.replace(/\/$/, "");
+  if (clean !== BASE_PATH) return null;
+
+  const qs = new URLSearchParams(queryStr ?? "");
+  const queueId = qs.get("queue_id");
+  const startDate = qs.get("start_date");
+  const endDate = qs.get("end_date");
+
+  if (!queueId || !startDate || !endDate) {
+    return {
+      error: "queue_id, start_date e end_date são obrigatórios.",
+      status: 422,
+    };
+  }
+
+  const requestedBucket = qs.get("bucket") as SlaTimeseriesBucket | null;
+  const bucket: SlaTimeseriesBucket =
+    requestedBucket && ["day", "week", "month"].includes(requestedBucket)
+      ? requestedBucket
+      : autoBucket(startDate, endDate);
+
+  // Em modo apresentação SEMPRE produzimos dados — nunca devolvemos vazio,
+  // independente do range. Range inválido (start > end, formato esquisito)
+  // cai num fallback de 14 dias terminando hoje.
+  let buckets = listBuckets(startDate, endDate, bucket);
+  if (buckets.length === 0) {
+    const today = new Date();
+    const todayIso = fmtIso(today);
+    const fallbackStart = new Date(today);
+    fallbackStart.setUTCDate(fallbackStart.getUTCDate() - 13);
+    buckets = listBuckets(fmtIso(fallbackStart), todayIso, "day");
+  }
+
+  const data: SlaTimeseriesPoint[] = buckets.map(({ iso, days }) => {
+    // Cada bucket = soma dos dias subjacentes. Aplicar fórmula DEPOIS de
+    // somar é o que naturalmente suaviza a curva em escalas maiores
+    // (variância natural de 7/30 dias se cancela).
+    const dailyTotals = days.map((d) => generateDailyTotals(queueId, d));
+    const aggregated = sumDays(dailyTotals);
+    return pointFromTotals(iso, aggregated);
+  });
+
+  const response: SlaTimeseriesResponse = {
+    queue: {
+      id: queueId,
+      name: QUEUE_NAMES[queueId] ?? `Fila ${queueId}`,
+    },
+    bucket,
+    range: { start_date: startDate, end_date: endDate },
+    data,
+  };
+
+  console.debug(
+    `[demo] GET ${path} → sla-timeseries (${data.length} pontos, bucket=${bucket})`,
+  );
+
+  return { data: response as unknown as T, status: 200 };
+}

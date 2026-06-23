@@ -1,0 +1,291 @@
+import { ApiService, withPresentation } from "./base";
+import type {
+  Project,
+  Pause,
+  Agent,
+  CallCenterDashboard,
+  AgentSummaryOverview,
+  AgentDailyEventsPayload,
+  AgentCallsIndex,
+  AgentHourlyCall,
+  AgentHistoricDay,
+  AgentHistoricWeek,
+  AgentHistoricResponse,
+} from "@/types/call-center";
+import type { ApiListResponse } from "@/types/common";
+import {
+  adaptModuleDashboard,
+  type NestedStats,
+} from "@/lib/dashboard-shape";
+
+class CallCenterApiService extends ApiService {
+  // Projects
+  async listProjects(params: string) {
+    const fullPath = `/callcenter/projects/?${params}`;
+    return withPresentation<ApiListResponse<Project>>(
+      () => this.get<ApiListResponse<Project>>(fullPath),
+      fullPath,
+      "get",
+    );
+  }
+  async getProject(id: string) {
+    return withPresentation<Project>(
+      () => this.get<Project>(`/callcenter/projects/${id}`),
+      `/callcenter/projects/${id}`,
+      "get",
+    );
+  }
+  async createProject(data: object) {
+    return withPresentation<Project>(
+      () => this.post<Project>("/callcenter/projects/", data),
+      "/callcenter/projects/",
+      "post",
+      data,
+    );
+  }
+  async updateProject(id: string, data: object) {
+    return withPresentation<Project>(
+      () => this.put<Project>(`/callcenter/projects/${id}`, data),
+      `/callcenter/projects/${id}`,
+      "put",
+      data,
+    );
+  }
+  async deleteProject(id: string) {
+    return withPresentation<void>(
+      () => this.delete<void>(`/callcenter/projects/${id}`),
+      `/callcenter/projects/${id}`,
+      "delete",
+    );
+  }
+  async listProjectsFlat() {
+    // Backend devolve já no formato de option (`{value, label}`), não Project.
+    return this.get<Array<{ value: number; label: string }>>(
+      "/callcenter/projects/list",
+    );
+  }
+
+  // Pauses
+  async listPauses(params: string) {
+    const fullPath = `/callcenter/pauses/?${params}`;
+    return withPresentation<ApiListResponse<Pause>>(
+      () => this.get<ApiListResponse<Pause>>(fullPath),
+      fullPath,
+      "get",
+    );
+  }
+  async getPause(id: string) {
+    return withPresentation<Pause>(
+      () => this.get<Pause>(`/callcenter/pauses/${id}`),
+      `/callcenter/pauses/${id}`,
+      "get",
+    );
+  }
+  async createPause(data: object) {
+    return withPresentation<Pause>(
+      () => this.post<Pause>("/callcenter/pauses/", data),
+      "/callcenter/pauses/",
+      "post",
+      data,
+    );
+  }
+  async updatePause(id: string, data: object) {
+    return withPresentation<Pause>(
+      () => this.put<Pause>(`/callcenter/pauses/${id}`, data),
+      `/callcenter/pauses/${id}`,
+      "put",
+      data,
+    );
+  }
+  async deletePause(id: string) {
+    return withPresentation<void>(
+      () => this.delete<void>(`/callcenter/pauses/${id}`),
+      `/callcenter/pauses/${id}`,
+      "delete",
+    );
+  }
+  async listPausesFlat() {
+    return this.get<Pause[]>("/callcenter/pauses/list");
+  }
+
+  // Agents
+  async listAgents(params: string) {
+    const fullPath = `/callcenter/agents/?${params}`;
+    return withPresentation<ApiListResponse<Agent>>(
+      () => this.get<ApiListResponse<Agent>>(fullPath),
+      fullPath,
+      "get",
+    );
+  }
+  async getAgent(id: string) {
+    return withPresentation<Agent>(
+      () => this.get<Agent>(`/callcenter/agents/${id}`),
+      `/callcenter/agents/${id}`,
+      "get",
+    );
+  }
+  async createAgent(data: object) {
+    return withPresentation<Agent>(
+      () => this.post<Agent>("/callcenter/agents/", data),
+      "/callcenter/agents/",
+      "post",
+      data,
+    );
+  }
+  async updateAgent(id: string, data: object) {
+    return withPresentation<Agent>(
+      () => this.put<Agent>(`/callcenter/agents/${id}`, data),
+      `/callcenter/agents/${id}`,
+      "put",
+      data,
+    );
+  }
+  async deleteAgent(id: string) {
+    return withPresentation<void>(
+      () => this.delete<void>(`/callcenter/agents/${id}`),
+      `/callcenter/agents/${id}`,
+      "delete",
+    );
+  }
+
+  // Agent summary (resumo do operador)
+  private summaryQS(dateStart?: string) {
+    return dateStart ? `?date_start=${encodeURIComponent(dateStart)}` : "";
+  }
+
+  async getAgentSummaryOverview(id: string, dateStart?: string) {
+    return this.get<AgentSummaryOverview>(
+      `/callcenter/agent/summary/${id}/overview${this.summaryQS(dateStart)}`,
+    );
+  }
+  async getAgentSummaryEvents(id: string, dateStart?: string) {
+    return this.get<AgentDailyEventsPayload>(
+      `/callcenter/agent/summary/${id}/events${this.summaryQS(dateStart)}`,
+    );
+  }
+  async getAgentSummaryCalls(id: string, dateStart?: string) {
+    return this.get<AgentCallsIndex>(
+      `/callcenter/agent/summary/${id}/calls/${this.summaryQS(dateStart)}`,
+    );
+  }
+  async getAgentSummaryHourlyOutgoing(id: string, dateStart?: string) {
+    return this.get<AgentHourlyCall[]>(
+      `/callcenter/agent/summary/${id}/calls/hourly-outgoing${this.summaryQS(dateStart)}`,
+    );
+  }
+  async getAgentSummaryHourlyIncoming(id: string, dateStart?: string) {
+    return this.get<AgentHourlyCall[]>(
+      `/callcenter/agent/summary/${id}/calls/hourly-incoming${this.summaryQS(dateStart)}`,
+    );
+  }
+  async getAgentSummaryHourlyInternal(id: string, dateStart?: string) {
+    return this.get<AgentHourlyCall[]>(
+      `/callcenter/agent/summary/${id}/calls/hourly-internal${this.summaryQS(dateStart)}`,
+    );
+  }
+  async getAgentSummaryHistoric7d(id: string) {
+    return this.get<AgentHistoricResponse<AgentHistoricDay>>(
+      `/callcenter/agent/summary/${id}/historic/7d`,
+    );
+  }
+  /**
+   * Histórico semanal — `days` é a janela total ([7, 90]); agregação por
+   * semana ISO acontece no backend (`YEARWEEK(calldate, 1)`).
+   */
+  async getAgentSummaryHistoricWeeks(id: string, days: number) {
+    return this.get<AgentHistoricResponse<AgentHistoricWeek>>(
+      `/callcenter/agent/summary/${id}/historic/weeks/${days}`,
+    );
+  }
+
+  // Reports
+  async getAnalytic(params: string) {
+    const fullPath = `/callcenter/reports/historic/analytic/?${params}`;
+    return withPresentation<unknown>(
+      () => this.get<unknown>(fullPath),
+      fullPath,
+      "get",
+    );
+  }
+  async getSynthetic(params: string) {
+    const fullPath = `/callcenter/reports/historic/synthetic/?${params}`;
+    return withPresentation<unknown>(
+      () => this.get<unknown>(fullPath),
+      fullPath,
+      "get",
+    );
+  }
+  async getPausesReport(params: string) {
+    const fullPath = `/callcenter/reports/pauses/?${params}`;
+    return withPresentation<unknown>(
+      () => this.get<unknown>(fullPath),
+      fullPath,
+      "get",
+    );
+  }
+  async getUnlocksReport(params: string) {
+    const fullPath = `/callcenter/reports/unlocks/?${params}`;
+    return withPresentation<unknown>(
+      () => this.get<unknown>(fullPath),
+      fullPath,
+      "get",
+    );
+  }
+
+  // Dashboard
+  async getDashboard() {
+    return this.get<CallCenterDashboard>("/dashboards/callcenter/");
+  }
+
+  /**
+   * Dashboard Call Center — shape **canônico** (`ModuleDashboard` +
+   * counts de agentes por projeto).
+   *
+   * Espelha `pbxApi.getDashboardCanonical()` trocando os keys do payload:
+   *  - `calls_by_agent`     (no PBX: `calls_by_extension`)
+   *  - `agentesAtivos`      (no PBX: `ramaisAtivos`)
+   *  - `agentesAtivosGraph` (no PBX: `ramaisAtivosGraph`)
+   *
+   * Janela: 24h rolling em buckets de 10min. Sem comparativo
+   * período-anterior (backend não envia).
+   */
+  async getDashboardCanonical() {
+    const raw = await this.fetchCallCenterRaw();
+    if (raw.error || !raw.data) return { error: raw.error, data: undefined };
+
+    const legacy = raw.data;
+    const dashboard = adaptModuleDashboard({
+      calls: legacy.calls_by_agent ?? {},
+      entities: legacy.agentesAtivos ?? {},
+      graph: legacy.agentesAtivosGraph,
+    });
+
+    const agentCounts = Object.fromEntries(
+      Object.entries(legacy.agentesAtivos ?? {}).map(([id, d]) => [id, d.count]),
+    );
+
+    return {
+      data: {
+        dashboard,
+        agentCounts,
+      },
+    };
+  }
+
+  /** Busca cru — via `withPresentation` (handler `@/lib/presentation/handlers/dashboards`). */
+  private async fetchCallCenterRaw() {
+    type RawShape = {
+      calls_by_agent?: NestedStats;
+      agentesAtivos?: Record<string, { name: string; count: number }>;
+      agentesAtivosGraph?: { series: number[]; labels: string[] };
+    };
+
+    return withPresentation<RawShape>(
+      () => this.get<RawShape>("/dashboards/callcenter/"),
+      "/dashboards/callcenter/",
+      "get",
+    );
+  }
+}
+
+export const callCenterApi = new CallCenterApiService();

@@ -1,0 +1,279 @@
+/*
+Navicat Premium Data Transfer
+Source Server         : ezcall - Homologação
+Source Server Type    : MySQL
+Source Server Version : 50564 (5.5.64-MariaDB)
+Source Host           : 10.4.0.235:3306
+Source Schema         : asteriskcdrdb
+Target Server Type    : MySQL
+Target Server Version : 50564 (5.5.64-MariaDB)
+File Encoding         : 65001
+Date: 23/05/2024 09:01:14
+*/
+
+SET NAMES utf8mb4;
+
+SET FOREIGN_KEY_CHECKS = 0;
+
+ALTER TABLE `asteriskcdrdb`.`cdr`
+ADD COLUMN `id` int UNSIGNED NOT NULL AUTO_INCREMENT FIRST,
+ADD COLUMN `eventdate` date NULL DEFAULT '0000-00-00' AFTER `sequence`,
+ADD PRIMARY KEY (`id`);
+
+ALTER TABLE `asteriskcdrdb`.`cdr` CHARACTER SET = utf8mb4 COLLATE = utf8mb4_unicode_ci;
+
+ALTER TABLE `asteriskcdrdb`.`cel` CHARACTER SET = utf8mb4 COLLATE = utf8mb4_unicode_ci;
+
+-- ----------------------------
+-- Table structure for cdr_logs
+-- ----------------------------
+DROP TABLE IF EXISTS `cdr_logs`;
+
+CREATE TABLE `cdr_logs` (
+    `id` int(11) unsigned NOT NULL AUTO_INCREMENT,
+    `calldate` datetime NOT NULL DEFAULT '0000-00-00 00:00:00',
+    `clid` varchar(80) NOT NULL DEFAULT '',
+    `src` varchar(80) NOT NULL DEFAULT '',
+    `dst` varchar(80) NOT NULL DEFAULT '',
+    `dcontext` varchar(80) NOT NULL DEFAULT '',
+    `channel` varchar(80) NOT NULL DEFAULT '',
+    `dstchannel` varchar(80) NOT NULL DEFAULT '',
+    `lastapp` varchar(80) NOT NULL DEFAULT '',
+    `lastdata` varchar(80) NOT NULL DEFAULT '',
+    `duration` int(11) NOT NULL DEFAULT 0,
+    `billsec` int(11) NOT NULL DEFAULT 0,
+    `disposition` varchar(45) NOT NULL DEFAULT '',
+    `amaflags` int(11) NOT NULL DEFAULT 0,
+    `accountcode` varchar(20) NOT NULL DEFAULT '',
+    `uniqueid` varchar(32) NOT NULL DEFAULT '',
+    `userfield` varchar(255) NOT NULL DEFAULT '',
+    `did` varchar(50) NOT NULL DEFAULT '',
+    `recordingfile` varchar(255) NOT NULL DEFAULT '',
+    `cnum` varchar(80) NOT NULL DEFAULT '',
+    `cnam` varchar(80) NOT NULL DEFAULT '',
+    `outbound_cnum` varchar(80) NOT NULL DEFAULT '',
+    `outbound_cnam` varchar(80) NOT NULL DEFAULT '',
+    `dst_cnam` varchar(80) NOT NULL DEFAULT '',
+    `linkedid` varchar(32) NOT NULL DEFAULT '',
+    `peeraccount` varchar(80) NOT NULL DEFAULT '',
+    `sequence` int(11) NOT NULL DEFAULT 0,
+    `eventdate` date NOT NULL DEFAULT '0000-00-00',
+    PRIMARY KEY (`id`, `eventdate`, `calldate`) USING BTREE,
+    KEY `IDX_UNIQUEID` (`uniqueid`) USING BTREE,
+    KEY `idx_calldate` (`calldate`) USING BTREE,
+    KEY `idx_dst` (`dst`) USING BTREE,
+    KEY `idx_account` (`accountcode`) USING BTREE,
+    KEY `idx_eventdate` (`eventdate`) USING BTREE,
+    KEY `idx_cdr_logs_linkedid` (`linkedid`),
+    KEY `idx_cdr_logs_calldate` (`calldate`),
+    KEY `idx_cdr_logs_lastapp` (`lastapp`),
+    KEY `idx_cdr_logs_dcontext` (`dcontext`),
+    KEY `idx_cdr_logs_disposition` (`disposition`),
+    KEY `idx_cdr_logs_uniqueid` (`uniqueid`),
+    KEY `idx_cdr_logs_dst` (`dst`),
+    KEY `idx_cdr_logs_linkedid_lastapp_dcontext_calldate` (
+        `linkedid`,
+        `lastapp`,
+        `dcontext`,
+        `calldate`
+    ),
+    KEY `idx_cdr_logs_linkedid_disposition` (`linkedid`, `disposition`)
+) ENGINE = InnoDB DEFAULT CHARSET = utf8mb4 COLLATE = utf8mb4_unicode_ci ROW_FORMAT = COMPACT;
+
+-- ----------------------------
+-- Table structure for lastcall
+-- ----------------------------
+DROP TABLE IF EXISTS `lastcall`;
+
+CREATE TABLE `lastcall` (
+    `id` int(11) unsigned NOT NULL AUTO_INCREMENT,
+    `extension` varchar(80) DEFAULT NULL,
+    `calldate` datetime DEFAULT NULL,
+    `duration` int(11) DEFAULT NULL,
+    `billsec` int(11) DEFAULT NULL,
+    `number` varchar(80) DEFAULT NULL,
+    `type` varchar(80) DEFAULT NULL,
+    `total` int(11) unsigned DEFAULT NULL,
+    `calldate_end` datetime DEFAULT NULL,
+    PRIMARY KEY (`id`),
+    UNIQUE KEY `extension` (`extension`)
+) ENGINE = InnoDB DEFAULT CHARSET = utf8mb4 COLLATE = utf8mb4_unicode_ci;
+
+-- ----------------------------
+-- Table structure for cdr_recents
+-- ----------------------------
+DROP TABLE IF EXISTS `cdr_recents`;
+
+CREATE TABLE `cdr_recents` (
+    `id` int(11) unsigned NOT NULL AUTO_INCREMENT,
+    `calldate` datetime NOT NULL DEFAULT '0000-00-00 00:00:00',
+    `clid` varchar(80) NOT NULL DEFAULT '',
+    `src` varchar(80) NOT NULL DEFAULT '',
+    `dst` varchar(80) NOT NULL DEFAULT '',
+    `dcontext` varchar(80) NOT NULL DEFAULT '',
+    `channel` varchar(80) NOT NULL DEFAULT '',
+    `dstchannel` varchar(80) NOT NULL DEFAULT '',
+    `lastapp` varchar(80) NOT NULL DEFAULT '',
+    `lastdata` varchar(80) NOT NULL DEFAULT '',
+    `duration` int(11) NOT NULL DEFAULT 0,
+    `billsec` int(11) NOT NULL DEFAULT 0,
+    `disposition` varchar(45) NOT NULL DEFAULT '',
+    `amaflags` int(11) NOT NULL DEFAULT 0,
+    `accountcode` varchar(20) NOT NULL DEFAULT '',
+    `uniqueid` varchar(32) NOT NULL DEFAULT '',
+    `userfield` varchar(255) NOT NULL DEFAULT '',
+    `did` varchar(50) NOT NULL DEFAULT '',
+    `recordingfile` varchar(255) NOT NULL DEFAULT '',
+    `cnum` varchar(80) NOT NULL DEFAULT '',
+    `cnam` varchar(80) NOT NULL DEFAULT '',
+    `outbound_cnum` varchar(80) NOT NULL DEFAULT '',
+    `outbound_cnam` varchar(80) NOT NULL DEFAULT '',
+    `dst_cnam` varchar(80) NOT NULL DEFAULT '',
+    `linkedid` varchar(32) NOT NULL DEFAULT '',
+    `peeraccount` varchar(80) NOT NULL DEFAULT '',
+    `sequence` int(11) NOT NULL DEFAULT 0,
+    `eventdate` date NOT NULL DEFAULT '0000-00-00',
+    PRIMARY KEY (`id`, `eventdate`, `calldate`) USING BTREE,
+    KEY `IDX_UNIQUEID` (`uniqueid`) USING BTREE,
+    KEY `idx_calldate` (`calldate`) USING BTREE,
+    KEY `idx_dst` (`dst`) USING BTREE,
+    KEY `idx_account` (`accountcode`) USING BTREE,
+    KEY `idx_eventdate` (`eventdate`) USING BTREE,
+    KEY `idx_cdr_recents_linkedid` (`linkedid`),
+    KEY `idx_cdr_recents_calldate` (`calldate`),
+    KEY `idx_cdr_recents_lastapp` (`lastapp`),
+    KEY `idx_cdr_recents_dcontext` (`dcontext`),
+    KEY `idx_cdr_recents_disposition` (`disposition`),
+    KEY `idx_cdr_recents_uniqueid` (`uniqueid`),
+    KEY `idx_cdr_recents_dst` (`dst`),
+    KEY `idx_cdr_recents_linkedid_lastapp_dcontext_calldate` (
+        `linkedid`,
+        `lastapp`,
+        `dcontext`,
+        `calldate`
+    ),
+    KEY `idx_cdr_recents_linkedid_disposition` (`linkedid`, `disposition`)
+) ENGINE = InnoDB DEFAULT CHARSET = utf8mb4 COLLATE = utf8mb4_unicode_ci ROW_FORMAT = COMPACT;
+
+-- ----------------------------
+-- Triggers structure for table cdr
+-- ----------------------------
+DROP TRIGGER IF EXISTS `Tgr_Cdr_Before_Insert`;
+
+delimiter;
+
+;
+
+CREATE TRIGGER `Tgr_Cdr_Before_Insert` BEFORE INSERT ON `cdr` FOR EACH ROW BEGIN
+
+    DECLARE extension VARCHAR(80);
+    DECLARE number VARCHAR(80);
+    DECLARE type VARCHAR(80);
+
+    if (NEW.eventdate is NULL OR NEW.eventdate = '') then
+		set NEW.eventdate = NEW.calldate;
+	end if;
+
+
+    IF((SELECT length(NEW.src)) < (SELECT length(NEW.dst))) THEN
+        SET @extension      = NEW.src;
+        SET @type          = 'OUTGOING';
+        SET @number       = NEW.dst;
+    END IF;
+
+    IF ((SELECT length(NEW.src)) > (SELECT length(NEW.dst))) THEN
+        SET @extension 		= NEW.dst;
+        SET @type       	= 'INCOMING';
+        SET @number   	= NEW.src;
+    END IF;
+
+    IF ((SELECT length(NEW.src)) = (SELECT length(NEW.dst))) THEN
+        SET @extension 		= NEW.dst;
+        SET @type       	= 'INTERNAL';
+        SET @number   	= NEW.src;
+    END IF;
+
+
+    IF EXISTS ((SELECT * FROM `asterisk`.`devices` where id = @extension)) THEN
+
+        IF(NEW.lastapp = 'Dial') THEN
+                INSERT INTO asteriskcdrdb.lastcall (`id`, `extension`, `calldate`, `duration`, `billsec`, `number`, `type`, `total`,`calldate_end`) VALUES (NULL, @extension, New.calldate, New.duration, New.billsec, @number, @type, 1,now())
+                ON DUPLICATE KEY UPDATE `calldate` = NEW.calldate, `duration` = NEW.duration, `billsec` = NEW.billsec, `number` = @number, `type` = @type, `total` =  `lastcall`.total + 1, `calldate_end` = now();
+                IF(@type = 'INTERNAL') THEN
+                    INSERT INTO asteriskcdrdb.lastcall (`id`, `extension`, `calldate`, `duration`, `billsec`, `number`, `type`, `total`,`calldate_end`) VALUES (NULL, @number, New.calldate, New.duration, New.billsec, @extension, @type, 1,now())
+                    ON DUPLICATE KEY UPDATE `calldate` = NEW.calldate, `duration` = NEW.duration, `billsec` = NEW.billsec, `number` = @extension, `type` = @type, `total` =  `lastcall`.total + 1, `calldate_end` = now();
+                END IF;
+        END IF;
+
+    END IF;
+
+END
+;;
+
+delimiter;
+
+-- ----------------------------
+-- Triggers structure for table cdr
+-- ----------------------------
+DROP TRIGGER IF EXISTS `Tgr_Cdr_After_Insert`;
+
+delimiter;
+
+;
+
+CREATE TRIGGER `Tgr_Cdr_After_Insert` AFTER INSERT ON `cdr` FOR EACH ROW BEGIN
+    IF LEFT(NEW.src, 4) != 'DISC' THEN
+INSERT INTO `asteriskcdrdb`.`cdr_logs` (`id`, `calldate`,`clid`,`src`,`dst`,`dcontext`,`channel`,`dstchannel`,`lastapp`,`lastdata`,`duration`,`billsec`,`disposition`,`amaflags`,`accountcode`,`peeraccount`,`uniqueid`,`userfield`,`did`,`linkedid`,`sequence`,`recordingfile`,`cnum`,`cnam`,`outbound_cnum`,`outbound_cnam`,`dst_cnam`,`eventdate`) VALUES (NULL, NEW.calldate,NEW.clid,NEW.src,NEW.dst,NEW.dcontext,NEW.channel,NEW.dstchannel,NEW.lastapp,NEW.lastdata,NEW.duration,NEW.billsec,NEW.disposition,NEW.amaflags,NEW.accountcode,NEW.peeraccount,NEW.uniqueid,NEW.userfield,NEW.did,NEW.linkedid,NEW.sequence,NEW.recordingfile,NEW.cnum,NEW.cnam,NEW.outbound_cnum,NEW.outbound_cnam,NEW.dst_cnam,NEW.eventdate);
+    END IF;
+
+END
+;;
+
+delimiter;
+
+-- ----------------------------
+-- Triggers structure for table cdr_logs
+-- ----------------------------
+DROP TRIGGER IF EXISTS `Tgr_Logs_Recent`;
+
+delimiter;
+
+;
+
+CREATE TRIGGER `Tgr_Logs_Recent` AFTER INSERT ON `cdr_logs` FOR EACH ROW BEGIN
+    IF LEFT(NEW.src, 4) != 'DISC' THEN
+INSERT INTO `asteriskcdrdb`.`cdr_recents` (`id`, `calldate`,`clid`,`src`,`dst`,`dcontext`,`channel`,`dstchannel`,`lastapp`,`lastdata`,`duration`,`billsec`,`disposition`,`amaflags`,`accountcode`,`peeraccount`,`uniqueid`,`userfield`,`did`,`linkedid`,`sequence`,`recordingfile`,`cnum`,`cnam`,`outbound_cnum`,`outbound_cnam`,`dst_cnam`,`eventdate`) VALUES (NULL, NEW.calldate,NEW.clid,NEW.src,NEW.dst,NEW.dcontext,NEW.channel,NEW.dstchannel,NEW.lastapp,NEW.lastdata,NEW.duration,NEW.billsec,NEW.disposition,NEW.amaflags,NEW.accountcode,NEW.peeraccount,NEW.uniqueid,NEW.userfield,NEW.did,NEW.linkedid,NEW.sequence,NEW.recordingfile,NEW.cnum,NEW.cnam,NEW.outbound_cnum,NEW.outbound_cnam,NEW.dst_cnam,NEW.eventdate);
+    END IF;
+
+END
+;;
+
+delimiter;
+
+-- ----------------------------
+-- Events structure for table cdr_logs
+-- ----------------------------
+
+DROP EVENT IF EXISTS `purge_old_logs`;
+
+-- Evento para limpeza automática de logs antigos
+-- Este evento é executado diariamente e realiza duas operações:
+-- 1. Remove registros da tabela cdr_logs mais antigos que 120 dias
+-- 2. Remove registros da tabela cdr_recents mais antigos que 1 dia
+-- O evento é definido para iniciar no dia seguinte à sua criação, à meia-noite
+-- É executado com privilégios do usuário root e não é preservado após sua execução
+
+CREATE DEFINER=`root`@`%` EVENT `purge_old_logs`
+ON SCHEDULE EVERY 1 DAY
+STARTS CURRENT_DATE + INTERVAL 1 DAY
+ON COMPLETION NOT PRESERVE
+ENABLE
+DO
+BEGIN
+    DELETE FROM asteriskcdrdb.cdr_logs
+    WHERE eventdate <= DATE_SUB(CURRENT_DATE, INTERVAL 120 DAY);
+    DELETE FROM asteriskcdrdb.cdr_recents
+    WHERE calldate <= DATE_SUB(NOW(), INTERVAL 1 DAY);
+END;
+
+SET FOREIGN_KEY_CHECKS = 1;

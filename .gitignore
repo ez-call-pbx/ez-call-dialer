@@ -1,0 +1,18 @@
+# Dependências locais
+node_modules/
+
+# Envs locais — contêm senhas, NÃO versionar
+.env
+.env.local
+.env.monitor
+.env.*.local
+
+# Logs e dumps
+*.log
+logs/
+npm-debug.log*
+
+# OS / IDE
+.DS_Store
+.vscode/
+.idea/

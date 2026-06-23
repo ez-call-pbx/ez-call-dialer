@@ -1,0 +1,18 @@
+# Não copiar para a imagem Docker:
+node_modules/
+npm-debug.log*
+
+# Envs locais (segurança — senhas não devem vazar para a imagem)
+.env
+.env.local
+.env.monitor
+.env.*.local
+
+# OS / IDE
+.DS_Store
+.vscode/
+.idea/
+
+# Docs e arquivos de desenvolvimento
+*.md
+.gitignore

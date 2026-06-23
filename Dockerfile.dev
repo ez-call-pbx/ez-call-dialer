@@ -1,0 +1,24 @@
+# Dockerfile.dev — imagem usada APENAS pelo docker-compose-dev.yaml.
+#
+# Diferença para o Dockerfile (prod):
+#
+#   - NÃO faz `COPY . .` e NÃO faz `npm install` na imagem.
+#     Em dev, o código e o node_modules vêm do HOST via bind mount
+#     (`./ez-call-dialer:/app` no compose-dev). O dev controla as deps
+#     com `npm install` rodado no diretório do host como em qualquer
+#     projeto Node — nenhum truque de volume Docker.
+#
+#   - Inclui nodemon (npm install no host instala devDependencies).
+#     O CMD usa `npm run dev` (que aciona `nodemon index.js`).
+#
+# Esta é a referência do novo padrão dev para serviços Node deste workspace.
+# Os outros serviços (ami-events, agent-ws, etc.) ainda usam o padrão antigo
+# com VOLUME /app — migrar quando precisarem ser tocados.
+
+FROM node:18-alpine
+
+WORKDIR /app
+
+# Sem COPY, sem RUN npm install — código + node_modules são montados do host.
+
+CMD ["sh", "-c", "ulimit -c 0 && npm run dev"]

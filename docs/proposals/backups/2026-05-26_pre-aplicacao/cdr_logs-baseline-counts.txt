@@ -1,0 +1,30 @@
+═══════════════════════════════════════════════════════════════════
+Baseline counts — asteriskcdrdb
+Gerado em 2026-05-26T14:47:02Z
+═══════════════════════════════════════════════════════════════════
+
+── Volume das 3 tabelas (deve aumentar em cdr_logs/cdr_recents pós-trigger) ──
+tab	n
+cdr	39224
+tab	n
+cdr_logs	475
+tab	n
+cdr_recents	30
+
+── Linhas com src começando com DISC (DEVEM estar apenas em cdr) ──
+tab	n
+cdr_DISC	25601
+tab	n
+cdr_logs_DISC	0
+tab	n
+cdr_recents_DISC	0
+
+── Linkedids únicos com perna DISC (para comparar pós-trigger) ──
+tab	n
+cdr_DISC_linkedids	12295
+
+── TESTE_XXX (chamadas nossas de teste atuais, devem permanecer iguais) ──
+tab	n
+cdr_TESTE_linkedids	5
+tab	n
+cdr_logs_TESTE_linkedids	5

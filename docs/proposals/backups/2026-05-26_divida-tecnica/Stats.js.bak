@@ -1,0 +1,940 @@
+const mysql = require("mysql2/promise");
+const Cache = require("./Cache");
+const { mysqlConfig } = require("./config/");
+const log = require("./helpers/logger");
+
+const connectionOptions = {
+  host: mysqlConfig.host,
+  user: mysqlConfig.user,
+  password: mysqlConfig.password,
+  port: mysqlConfig.port,
+  database: mysqlConfig.database,
+  waitForConnections: true,
+  connectionLimit: 10,
+  maxIdle: 5,
+  idleTimeout: 60000,
+  queueLimit: 0,
+  enableKeepAlive: true,
+  keepAliveInitialDelay: 0,
+  connectTimeout: 60000, // Timeout para conexão inicial
+  multipleStatements: true,
+  dateStrings: true,
+  supportBigNumbers: true, // Suporte para números grandes
+  bigNumberStrings: true, // Converte números grandes para strings
+  namedPlaceholders: true, // Suporte para placeholders nomeados
+  charset: "utf8mb4", // Charset adequado
+};
+
+const pool = mysql.createPool(connectionOptions);
+
+/**
+ * Executa uma query com timeout
+ * @param {Object} connection - Conexão do MySQL
+ * @param {Function} queryFn - Função que executa a query
+ * @param {Array} params - Parâmetros da query
+ * @param {number} timeout - Tempo máximo de execução em ms
+ * @returns {Promise}
+ */
+async function queryWithTimeout(connection, queryFn, params, timeout = 60000) {
+  return new Promise(async (resolve, reject) => {
+    const timeoutId = setTimeout(() => {
+      reject(new Error("Query timeout"));
+    }, timeout);
+
+    try {
+      const result = await queryFn(params);
+      clearTimeout(timeoutId);
+      resolve(result);
+    } catch (error) {
+      clearTimeout(timeoutId);
+      reject(error);
+    }
+  });
+}
+
+class Stats {
+  cdrTable = "asteriskcdrdb.cdr_recents";
+
+  agents = [];
+  extensions = [];
+  agents_extensions = [];
+
+  extensionDepartments = {};
+  agentsProjects = {};
+
+  calls = {
+    projects: {},
+    departments: {},
+  };
+
+  queues = {
+    answered: [],
+    abandoned: [],
+  };
+
+  constructor() {
+    this.pool = pool;
+    this.cache = Cache;
+  }
+
+  /**
+   * Define a tabela de CDR
+   * @param {*} table
+   */
+  setCdrTable(table) {
+    this.cdrTable = table;
+  }
+
+  /**
+   * Retorna os ramais dos agentes por projeto
+   * @param {*} agents
+   * @returns
+   */
+  getAgentsProjects(agents) {
+    if (!agents || !Array.isArray(agents)) return {};
+
+    return agents.reduce((acc, agent) => {
+      // Verifica se agent e suas propriedades necessárias existem
+      if (agent && agent.extension && agent.project_id) {
+        acc[agent.extension] = agent.project_id;
+      }
+      return acc;
+    }, {});
+  }
+
+  /**
+   * Retorna os ramais dos agentes por projeto
+   */
+  getExtensionsDepartments(extensions) {
+    return extensions.reduce((acc, extension) => {
+      acc[extension.extension] = extension.department_id;
+      return acc;
+    }, {});
+  }
+
+  /**
+   * Agrupa os ramais por projeto
+   * @param {*} agents
+   * @returns
+   */
+  groupExtensionsByProject(agents) {
+    return agents.reduce((acc, agent) => {
+      if (!acc[agent.project_id]) {
+        acc[agent.project_id] = [];
+      }
+      acc[agent.project_id].push(agent.extension);
+      return acc;
+    }, {});
+  }
+
+  /**
+   * Agrupa os ramais por departamento
+   * @param {*} extensions
+   * @returns
+   */
+  groupExtensionsByDepartment(extensions) {
+    return extensions.reduce((acc, extension) => {
+      if (!acc[extension.department_id]) {
+        acc[extension.department_id] = [];
+      }
+      acc[extension.department_id].push(extension.extension);
+      return acc;
+    }, {});
+  }
+
+  /**
+   * Verifica se o ramal é um agente
+   * @param {*} extension
+   * @returns
+   */
+  isAgent(extension) {
+    if (!this.agentsProjects) return false;
+    return Object.keys(this.agentsProjects).includes(extension);
+  }
+
+  /**
+   * Verifica se o ramal é um departamento
+   * @param {*} extension
+   * @returns
+   */
+  isExtension(extension) {
+    if (!this.extensionDepartments) return false;
+    return Object.keys(this.extensionDepartments).includes(extension);
+  }
+
+  /**
+   * Retorna o projeto do agente
+   */
+  getProjectByAgent(extension) {
+    return this.agentsProjects[extension];
+  }
+
+  /**
+   * Retorna o departamento do ramal
+   * @param {*} extension
+   * @returns
+   */
+  getDepartmentByExtension(extension) {
+    return this.extensionDepartments[extension];
+  }
+
+  async connect() {
+    return await this.cache.connect();
+  }
+
+  /**
+   * Wrapper para executar queries com retry e verificação de conexão
+   * @param {Function} queryFn - Função que executa a query
+   * @param {Object} options - Opções da query
+   * @param {number} maxRetries - Número máximo de tentativas
+   * @returns {Promise}
+   */
+  async executeQueryWithRetry(queryFn, options, maxRetries = 3) {
+    let lastError;
+
+    for (let attempt = 1; attempt <= maxRetries; attempt++) {
+      let connection;
+      try {
+        connection = await this.pool.getConnection();
+
+        // Configura um timeout maior para a conexão
+        await connection.query("SET SESSION wait_timeout = 300");
+        try {
+          await connection.query("SET SESSION max_statement_time = 300");
+        } catch (_) {
+          try {
+            await connection.query("SET SESSION max_execution_time = 300000");
+          } catch (_) {
+            // Servidor não suporta nenhuma das duas — segue sem timeout de statement
+          }
+        }
+
+        await connection.ping();
+
+        const timeout = this.getQueryTimeout(queryFn.name);
+        const result = await queryWithTimeout(
+          connection,
+          async () => await queryFn(options),
+          [],
+          timeout,
+        );
+
+        connection.release();
+        return result;
+      } catch (error) {
+        lastError = error;
+
+        if (error.message === "Query timeout") {
+          log.error(
+            `Query timeout na tentativa ${attempt} para ${queryFn.name}`,
+          );
+        } else {
+          log.error(
+            `Tentativa ${attempt} falhou para ${queryFn.name}:`,
+            error.message,
+          );
+        }
+
+        // Libera a conexão em caso de erro
+        if (connection) {
+          try {
+            connection.release();
+          } catch (releaseError) {
+            log.error("Erro ao liberar conexão:", releaseError);
+          }
+        }
+
+        if (attempt === maxRetries) {
+          throw new Error(
+            `Falha após ${maxRetries} tentativas em ${queryFn.name}: ${error.message}`,
+          );
+        }
+
+        // Aumenta o tempo de espera entre as tentativas
+        const waitTime = attempt * 2000; // 2s, 4s, 6s...
+        await new Promise((resolve) => setTimeout(resolve, waitTime));
+      }
+    }
+  }
+
+  // Função auxiliar para definir timeouts específicos
+  getQueryTimeout(queryName) {
+    const timeouts = {
+      "Chamadas Originadas": 180000, // 3 minutos
+      "Chamadas Recebidas": 180000, // 3 minutos
+      "Chamadas Atendidas em Fila": 240000, // 4 minutos
+      "Filas Atendidas": 180000, // 3 minutos
+      "Filas Abandonadas": 180000, // 3 minutos
+      default: 120000, // 2 minutos como padrão
+    };
+
+    return timeouts[queryName] || timeouts.default;
+  }
+
+  /**
+   * Executa os processos de consulta
+   * @param {*} startTime
+   * @param {*} endTime
+   * @returns
+   */
+  /**
+   * Processa uma janela de tempo. Quando `opts.extension` é fornecido, filtra
+   * todas as queries para esse ramal — usado pelo backfill manual via fila
+   * (queue.js). Sem `extension`, processa todos os ramais (caminho do cron
+   * forward em index.js).
+   *
+   * @param {string} startTime  "YYYY-MM-DD HH:mm:ss"
+   * @param {string} endTime    "YYYY-MM-DD HH:mm:ss"
+   * @param {{extension?: string|null}} [opts]
+   */
+  async run(startTime, endTime, opts = {}) {
+    const extension = opts.extension || null;
+    const tag = extension ? ` [ext:${extension}]` : "";
+    log.info(`* - Consultando dados entre ${startTime} e ${endTime}${tag}`);
+    log.info("--------------------------------");
+    const options = { startTime, endTime, extension };
+
+    // Reinicializa as estruturas de dados
+    this.calls = {
+      projects: {},
+      departments: {},
+    };
+
+    this.queues = {
+      answered: [],
+      abandoned: [],
+    };
+
+    // Lista de queries para executar
+    const queries = [
+      {
+        name: "Chamadas Originadas",
+        fn: async (opts) => {
+          const stream = await this.dadosChamadasOriginadasPorRamal(opts);
+          await this.processStreamData(stream);
+        },
+      },
+      {
+        name: "Chamadas Recebidas",
+        fn: async (opts) => {
+          const stream = await this.dadosGeraisChamadasRecebidasPorRamal(opts);
+          await this.processStreamData(stream);
+        },
+      },
+      {
+        name: "Chamadas Atendidas em Fila",
+        fn: async (opts) => {
+          const stream =
+            await this.dadosGeraisChamadasAtendidasEmFilaPorRamal(opts);
+          await this.processStreamData(stream);
+        },
+      },
+      {
+        name: "Filas Atendidas",
+        fn: async (opts) => {
+          const stream = await this.dadosGeraisChamadasAtendidasEmFila(opts);
+          this.queues.answered = await this.streamToArray(stream);
+        },
+      },
+      {
+        name: "Filas Abandonadas",
+        fn: async (opts) => {
+          const stream = await this.dadosGeraisChamadasAbandonadasEmFila(opts);
+          this.queues.abandoned = await this.streamToArray(stream);
+        },
+      },
+    ];
+
+    try {
+      await this.connect();
+
+      // Carrega dados iniciais
+      this.extensions = await this.getActiveExtensions();
+      this.agents = await this.getActiveAgents();
+      this.agentsProjects = this.getAgentsProjects(this.agents);
+      this.extensionDepartments = this.getExtensionsDepartments(
+        this.extensions,
+      );
+      this.agents_extensions = await this.getAgentExtensions();
+
+      // Executa todas as queries com retry
+      for (const query of queries) {
+        log.info(`Executando consulta: ${query.name}`);
+        try {
+          await this.executeQueryWithRetry(query.fn, options);
+          log.info(`Consulta ${query.name} executada com sucesso`);
+          log.info("--------------------------------");
+        } catch (error) {
+          log.error(`Falha na consulta ${query.name}:`, error.message);
+          throw error; // Propaga o erro para interromper o processamento
+        }
+      }
+
+      return [startTime, this.calls, this.queues];
+    } catch (error) {
+      log.error("Erro durante o processamento:", error);
+      throw error;
+    }
+  }
+
+  // Métodos auxiliares para processar streams
+  async processStreamData(stream) {
+    return new Promise((resolve, reject) => {
+      if (!stream || typeof stream.on !== "function") {
+        resolve([]);
+        return;
+      }
+
+      stream.on("data", (data) => this.processDataItem(data));
+      stream.on("end", resolve);
+      stream.on("error", reject);
+    });
+  }
+
+  /**
+   * Converte um stream para um array
+   * @param {*} stream
+   * @returns
+   */
+  async streamToArray(stream) {
+    // Se não for um stream, retorna o próprio valor
+    if (!stream || typeof stream.on !== "function") {
+      return Array.isArray(stream) ? stream : [stream];
+    }
+
+    return new Promise((resolve, reject) => {
+      const results = [];
+      stream.on("data", (data) => results.push(data));
+      stream.on("end", () => resolve(results));
+      stream.on("error", reject);
+    });
+  }
+
+  /**
+   * Processa os dados retornados das consultas
+   * @param {*} data
+   */
+  processData(data) {
+    // Modificado para processar tanto arrays quanto streams
+    if (Array.isArray(data)) {
+      data.forEach((key) => this.processDataItem(key));
+    } else {
+      data.on("data", (key) => this.processDataItem(key));
+    }
+  }
+
+  /**
+   * Processa os dados retornados das consultas
+   * @param {*} key
+   */
+  processDataItem(key) {
+    if (!key || !key.extension) return;
+
+    const isAgent = this.isAgent(key.extension);
+    const extension = key.extension;
+    const type = key.type;
+
+    if (isAgent) {
+      this.addCallToProject(type, extension, key);
+    } else {
+      this.addCallToDepartment(type, extension, key);
+    }
+  }
+
+  /**
+   * Adiciona a chamada ao projeto
+   * @param {*} type
+   * @param {*} extension
+   * @param {*} call
+   * @returns
+   */
+  addCallToProject(type, extension, call) {
+    //pegar o projeto do agente ou departamento, conforme o to
+    const project_id = this.getProjectByAgent(extension);
+    if (!this.calls.projects[project_id]) this.calls.projects[project_id] = {};
+    if (!this.calls.projects[project_id][extension])
+      this.calls.projects[project_id][extension] = {};
+    this.calls.projects[project_id][extension][type] = call;
+
+    return;
+  }
+
+  /**
+   * Adiciona a chamada ao departamento
+   * @param {*} type
+   * @param {*} extension
+   * @param {*} call
+   * @returns
+   */
+  addCallToDepartment(type, extension, call) {
+    //pegar o departamento do ramal ou agente, conforme o to
+    const department_id = this.getDepartmentByExtension(extension);
+    if (!this.calls.departments[department_id])
+      this.calls.departments[department_id] = {};
+    if (!this.calls.departments[department_id][extension])
+      this.calls.departments[department_id][extension] = {};
+    this.calls.departments[department_id][extension][type] = call;
+    return;
+  }
+
+  /**
+   * Retorna os departamentos
+   * Extensions pertence a um departamento
+   */
+  async getActiveExtensions() {
+    return this.cache.dataKeys("app:Extension:active:*");
+  }
+
+  /**
+   * Retorna os agentes ativos
+   * Agentes pertence a um projeto de Callcenter
+   */
+  async getActiveAgents() {
+    return this.cache.dataKeys("app:Agent:active:*");
+  }
+
+  /**
+   * Retorna as extensões dos agentes
+   */
+  async getAgentExtensions() {
+    const agents = this.agents;
+    return agents.map((agent) => agent.extension);
+  }
+
+  /**
+   * executa uma query no banco de dados do asterisk usando stream
+   * @param {string} query
+   * @param {Array} params
+   * @returns {Promise}
+   **/
+  async asteriskDbQueryStream(query, params = []) {
+    let connection;
+    try {
+      connection = await this.pool.getConnection();
+
+      const stream = await connection.connection.query(query, params).stream({
+        objectMode: true,
+        highWaterMark: 50,
+      });
+      //debug sql
+      // console.log("query", connection.connection.query(query, params).sql);
+
+      let isReleased = false;
+
+      const releaseConnection = () => {
+        if (!isReleased && connection) {
+          connection.release();
+          isReleased = true;
+        }
+      };
+
+      stream.on("error", (error) => {
+        log.error("Erro no stream:", error);
+        releaseConnection();
+        throw error;
+      });
+
+      stream.on("end", () => {
+        releaseConnection();
+      });
+
+      // Garante que a conexão será liberada mesmo em caso de erro não tratado
+      stream.on("close", () => {
+        releaseConnection();
+      });
+
+      return stream;
+    } catch (error) {
+      if (connection) connection.release();
+      throw error;
+    }
+  }
+
+  /**
+   * executa uma query normal no banco de dados do asterisk
+   * @param {string} query
+   * @param {Array} params
+   * @returns {Promise}
+   **/
+  async asteriskDbQuery(query, params = []) {
+    const [rows] = await this.pool.execute(query, params);
+    return rows;
+  }
+
+  /**
+   * Retrieves general statistics for abandoned calls in a queue within a specified time range.
+   *
+   * @param {Object} options - The options for retrieving the statistics.
+   * @param {string} options.startTime - The start time of the time range.
+   * @param {string} options.endTime - The end time of the time range.
+   * @returns {Promise} A promise that resolves to the query result.
+   */
+  async dadosGeraisChamadasAbandonadasEmFila(options) {
+    const { startTime, endTime } = options;
+    //Obs.: abandoned_upto_10 e abandoned_upto_20 são utilizados no calculo de SLA
+
+    const query = `
+      WITH call_durations AS (
+          SELECT
+              linkedid,
+              dst AS queue_id,
+              MIN(calldate) AS start_time,
+              MAX(calldate + INTERVAL duration SECOND) AS end_time,
+              SUM(duration) AS total_duration,
+              COUNT(*) AS call_attempts
+          FROM
+              ${this.cdrTable}
+          WHERE
+              lastapp = 'Queue'
+              AND disposition = 'NO ANSWER'
+              AND calldate BETWEEN ? AND ?
+          GROUP BY
+              linkedid, dst
+      ),
+      no_answered_calls AS (
+          SELECT
+              cd.linkedid,
+              cd.queue_id,
+              TIMESTAMPDIFF(SECOND, cd.start_time, cd.end_time) AS total_call_time,
+              SUM(case WHEN cr.disposition = 'ANSWERED' then 1 else 0 END) as total_answereds,
+              cd.call_attempts
+          FROM
+              call_durations cd
+          JOIN
+              ${this.cdrTable} cr
+          ON
+              cd.linkedid = cr.linkedid
+              AND cd.queue_id = cr.dst
+          GROUP BY
+              cd.linkedid, cd.queue_id, cd.start_time, cd.end_time, cd.call_attempts
+          HAVING total_answereds = 0
+      )
+      SELECT
+         'ABANDONEDINQUEUE' as type,
+          no_answered_calls.queue_id,
+          CAST(COUNT(DISTINCT no_answered_calls.linkedid) AS SIGNED) AS total_calls,
+          CAST(no_answered_calls.total_answereds AS SIGNED) as total_answered_calls,
+          CAST(COUNT(DISTINCT no_answered_calls.linkedid) AS SIGNED) AS total_no_answered_calls,
+          CAST(0 AS SIGNED) AS billsec,
+          CAST(SUM(no_answered_calls.total_call_time) AS SIGNED) AS duration,
+          CAST(SUM(CASE WHEN no_answered_calls.total_call_time <= 10 THEN 1 ELSE 0 END) AS SIGNED) as abandoned_upto_10,
+          CAST(SUM(CASE WHEN no_answered_calls.total_call_time > 10 AND no_answered_calls.total_call_time <= 20 THEN 1 ELSE 0 END) AS SIGNED) as abandoned_upto_20,
+          CAST(SUM(CASE WHEN no_answered_calls.total_call_time > 20 AND no_answered_calls.total_call_time <= 30 THEN 1 ELSE 0 END) AS SIGNED) as abandoned_upto_30
+      FROM
+          no_answered_calls
+      GROUP BY
+      no_answered_calls.queue_id`;
+    return this.asteriskDbQueryStream(query, [startTime, endTime]);
+  }
+
+  /**
+   * Retrieves general statistics for answered calls in a queue within a specified time range.
+   *
+   * @param {Object} options - The options for retrieving the statistics.
+   * @param {string} options.startTime - The start time of the time range.
+   * @param {string} options.endTime - The end time of the time range.
+   * @returns {Promise} A promise that resolves to the query result.
+   */
+  async dadosGeraisChamadasAtendidasEmFila(options) {
+    const { startTime, endTime } = options;
+    //Obs.: answered_upto_10 e answered_upto_20 são utilizados no calculo de SLA
+    const query = `
+      WITH chamadas_atendidas_fila AS (
+          SELECT
+              linkedid,
+              dst AS queue_id,
+              MIN(calldate) AS start_time,
+              MAX(calldate) AS end_time,
+              TIMESTAMPDIFF(SECOND, MIN(calldate), MAX(calldate)) AS total_call_time,
+              MAX(CASE WHEN disposition = 'ANSWERED' THEN duration ELSE 0 END) duration
+          FROM
+              ${this.cdrTable}
+          WHERE
+              calldate BETWEEN ? AND ?
+              AND uniqueid = linkedid
+              AND lastapp COLLATE utf8mb4_unicode_ci = 'Queue'
+              AND dcontext COLLATE utf8mb4_unicode_ci = 'ext-queues'
+          GROUP BY
+              linkedid
+      )
+      SELECT
+          'ANSWEREDINQUEUE' as type,
+          f.queue_id,
+          CAST(COUNT(DISTINCT f.linkedid) AS SIGNED) AS total_calls,
+          CAST(COUNT(DISTINCT f.linkedid) AS SIGNED) AS total_answered_calls,
+          CAST(0 AS SIGNED) as total_no_answered_calls,
+          CAST(SUM(CASE WHEN r.disposition = 'ANSWERED' THEN r.billsec ELSE 0 END) AS SIGNED) billsec,
+          CAST(SUM(f.duration + f.total_call_time) AS SIGNED) as duration,
+          CAST(SUM(f.total_call_time) AS SIGNED) as total_call_time,
+          CAST(SUM(f.duration) AS SIGNED) as total_duration,
+          CAST(SUM(CASE WHEN f.total_call_time <= 10 THEN 1 ELSE 0 END) AS SIGNED) as answered_upto_10,
+          CAST(SUM(CASE WHEN f.total_call_time > 10 AND f.total_call_time <= 20 THEN 1 ELSE 0 END) AS SIGNED) as answered_upto_20,
+          CAST(SUM(CASE WHEN f.total_call_time > 20 AND f.total_call_time <= 30 THEN 1 ELSE 0 END) AS SIGNED) as answered_upto_30
+      FROM
+          chamadas_atendidas_fila f
+      JOIN
+          ${this.cdrTable} r ON f.linkedid = r.linkedid
+      WHERE
+          r.dcontext like 'from%'
+          AND r.disposition = 'ANSWERED'
+      GROUP BY
+          f.queue_id
+    `;
+    return this.asteriskDbQueryStream(query, [startTime, endTime]);
+  }
+
+  /**
+   * Retrieves general data about answered calls in queue by extension.
+   *
+   * @param {Object} options - The options for retrieving the data.
+   * @param {string} options.startTime - The start time for the query.
+   * @param {string} options.endTime - The end time for the query.
+   * @returns {Promise} A promise that resolves to the query result.
+   */
+  async dadosGeraisChamadasAtendidasEmFilaPorRamal(options) {
+    const { startTime, endTime, extension = null } = options;
+    // O ramal "atendente" só aparece no segundo SELECT (r.dst). Filtramos
+    // lá — a CTE continua agregando por queue_id como antes.
+    const extFilter = extension ? "AND r.dst = ?" : "";
+    const query = `
+      WITH chamadas_atendidas_fila AS (
+          SELECT
+              linkedid,
+              dst AS queue_id,
+              MIN(calldate) AS start_time,
+              MAX(calldate) AS end_time,
+              TIMESTAMPDIFF(SECOND, MIN(calldate), MAX(calldate)) AS total_call_time,
+              MAX(CASE WHEN disposition = 'ANSWERED' THEN duration ELSE 0 END) duration
+          FROM
+              ${this.cdrTable}
+          WHERE
+              calldate BETWEEN ? AND ?
+              AND uniqueid = linkedid
+              AND lastapp COLLATE utf8mb4_unicode_ci = 'Queue'
+              AND dcontext COLLATE utf8mb4_unicode_ci = 'ext-queues'
+          GROUP BY
+              linkedid
+      )
+      SELECT
+           'ANSWEREDINQUEUE' as type,
+          r.dst as extension,
+          CAST(COUNT(DISTINCT f.linkedid) AS SIGNED) AS total_calls,
+          CAST(COUNT(DISTINCT f.linkedid) AS SIGNED) AS total_answered_calls,
+          CAST(0 AS SIGNED) as total_no_answered_calls,
+          CAST(SUM(CASE WHEN disposition = 'ANSWERED' THEN billsec ELSE 0 END) AS SIGNED) billsec,
+          CAST(SUM(f.duration + f.total_call_time) AS SIGNED) as duration
+      FROM
+          chamadas_atendidas_fila f
+      JOIN
+          ${this.cdrTable} r ON f.linkedid = r.linkedid
+      WHERE
+          r.dcontext like 'from%'
+          AND r.disposition = 'ANSWERED'
+          ${extFilter}
+      GROUP BY
+          extension
+    `;
+
+    const params = extension
+      ? [startTime, endTime, extension]
+      : [startTime, endTime];
+    return this.asteriskDbQueryStream(query, params);
+  }
+
+  /**
+   * Retrieves general data for incoming calls by extension within a specified time range.
+   *
+   * @param {Object} options - The options for retrieving the data.
+   * @param {string} options.startTime - The start time of the time range.
+   * @param {string} options.endTime - The end time of the time range.
+   * @returns {Promise<Array<Object>>} A promise that resolves to an array of objects representing the retrieved data.
+   */
+  async dadosGeraisChamadasRecebidasPorRamal(options) {
+    const { startTime, endTime, extension = null } = options;
+    const extFilter = extension ? "AND cdr.dst = ?" : "";
+    const query = `
+      SELECT
+          'INCOMING' as type,
+          cdr.dst as extension,
+          CAST(COUNT(*) AS SIGNED) AS total_calls,
+          CAST(SUM(CASE WHEN cdr.disposition = 'ANSWERED' THEN 1 ELSE 0 END) AS SIGNED) AS total_answered_calls,
+          CAST(SUM(CASE WHEN cdr.disposition != 'ANSWERED' THEN 1 ELSE 0 END) AS SIGNED) AS total_no_answered_calls,
+          CAST(SUM(cdr.billsec) AS SIGNED) AS billsec,
+          CAST(SUM(cdr.duration) AS SIGNED) AS duration
+      FROM
+          ${this.cdrTable} AS cdr
+      JOIN
+          asterisk.devices AS dev ON dev.id = cdr.dst COLLATE utf8mb4_unicode_ci
+      WHERE
+          cdr.calldate BETWEEN ? AND ?
+          AND cdr.dcontext = 'from-did-direct'
+          AND cdr.dstchannel != ''
+          AND cdr.lastdata != ''
+          ${extFilter}
+      GROUP BY
+          cdr.dst
+    `;
+    const params = extension
+      ? [startTime, endTime, extension]
+      : [startTime, endTime];
+    return this.asteriskDbQueryStream(query, params);
+  }
+
+  /**
+   * OUTGOING agregado por ramal — shape consumido pelo Dashboard.
+   *
+   * Subquery interna (`o`) é a query OUTGOING homologada em produção (2026-05-22),
+   * idêntica em:
+   *   - ez-call-api/App/Model/Call/OutgoingCall.php
+   *   - ez-call-report-generate/src/controllers/CallController.js (getOutgoingCalls)
+   *
+   * SELECT externo só agrega `o` por ramal para devolver
+   * `{extension, total_calls, total_answered_calls, total_no_answered_calls, billsec, duration}`.
+   *
+   * Invariantes da subquery (NÃO mudar sem re-homologar):
+   *   1. GROUP BY (linkedid, src, dst) — uma linha por chamada lógica.
+   *   2. JOIN asterisk.devices com COLLATE utf8mb4_unicode_ci.
+   *   3. WHERE src NOT LIKE 'DISC%' + LENGTH(src)=LENGTH(Device.id) + LENGTH(dst)>LENGTH(Device.id).
+   *   4. disposition: ANSWERED > BUSY > CONGESTION > NO ANSWER.
+   *   5. duration = TIMESTAMPDIFF wall-clock; billsec = MAX.
+   *
+   * Atenção: o `extFilter` (extension) vai DENTRO da subquery, não no SELECT externo
+   * — senão a dedup processaria todos os ramais antes do filtro.
+   *
+   * Mudança de semântica em relação à versão antiga (pré-homologação):
+   *   `total_no_answered_calls` agora conta chamadas lógicas não atendidas, não linhas de
+   *   CDR. Chamadas com várias pernas (ex: 2 BUSY + 1 ANSWERED) contam como 1 ANSWERED,
+   *   não 1 ANSWERED + 2 NO_ANSWER. Esperado e desejado.
+   */
+  async dadosChamadasOriginadasPorRamal(options) {
+    const { startTime, endTime, extension = null } = options;
+    const extFilter = extension ? "AND c.src = ?" : "";
+    const query = `
+      SELECT
+          'OUTGOING' as type,
+          o.src AS extension,
+          CAST(COUNT(*) AS SIGNED) AS total_calls,
+          CAST(SUM(CASE WHEN o.disposition = 'ANSWERED' THEN 1 ELSE 0 END) AS SIGNED) AS total_answered_calls,
+          CAST(SUM(CASE WHEN o.disposition != 'ANSWERED' THEN 1 ELSE 0 END) AS SIGNED) AS total_no_answered_calls,
+          CAST(SUM(o.billsec) AS SIGNED) AS billsec,
+          CAST(SUM(o.duration) AS SIGNED) AS duration
+      FROM (
+          SELECT
+              MIN(c.uniqueid) AS uniqueid,
+              c.linkedid,
+              MIN(c.calldate) AS calldate,
+              c.src,
+              c.dst,
+              CASE
+                  WHEN MAX(CASE WHEN c.disposition = 'ANSWERED' THEN 1 ELSE 0 END) = 1
+                      THEN 'ANSWERED'
+                  WHEN MAX(CASE WHEN c.disposition = 'BUSY' THEN 1 ELSE 0 END) = 1
+                      THEN 'BUSY'
+                  WHEN MAX(CASE WHEN c.disposition = 'CONGESTION' THEN 1 ELSE 0 END) = 1
+                      THEN 'CONGESTION'
+                  WHEN MAX(CASE WHEN c.disposition = 'NO ANSWER' THEN 1 ELSE 0 END) = 1
+                      THEN 'NO ANSWER'
+                  ELSE MAX(c.disposition)
+              END AS disposition,
+              TIMESTAMPDIFF(
+                  SECOND,
+                  MIN(c.calldate),
+                  MAX(DATE_ADD(c.calldate, INTERVAL c.duration SECOND))
+              ) AS duration,
+              MAX(c.billsec) AS billsec
+          FROM ${this.cdrTable} c
+          JOIN asterisk.devices AS Device
+              ON Device.id = c.src COLLATE utf8mb4_unicode_ci
+          WHERE
+              c.dcontext LIKE 'encaminhamento-%'
+              AND c.calldate BETWEEN ? AND ?
+              AND c.src NOT LIKE 'DISC%'
+              AND LENGTH(c.src) = LENGTH(Device.id)
+              AND LENGTH(c.dst) > LENGTH(Device.id)
+              ${extFilter}
+          GROUP BY
+              c.linkedid,
+              c.src,
+              c.dst
+      ) AS o
+      GROUP BY
+          o.src
+      ORDER BY
+          o.src
+    `;
+    const params = extension
+      ? [startTime, endTime, extension]
+      : [startTime, endTime];
+    return this.asteriskDbQueryStream(query, params);
+  }
+
+  /**
+   * Retrieves statistics for internal outgoing calls originated from a specific extension within a given time range.
+   *
+   * @param {Object} options - The options for retrieving the statistics.
+   * @param {string} options.startTime - The start time of the time range.
+   * @param {string} options.endTime - The end time of the time range.
+   * @returns {Promise<Array>} A promise that resolves to an array of statistics for internal outgoing calls.
+   */
+  async dadosChamadasInternasOriginadas(options) {
+    const { startTime, endTime } = options;
+    const query = `
+      SELECT
+          'INTERNALOUT' as type,
+          src as extension,
+          CAST(COUNT(*) AS SIGNED) AS total_calls,
+          CAST(SUM(CASE WHEN disposition = 'ANSWERED' THEN 1 ELSE 0 END) AS SIGNED) AS total_answered_calls,
+          CAST(SUM(CASE WHEN disposition != 'ANSWERED' THEN 1 ELSE 0 END) AS SIGNED) AS total_no_answered_calls,
+          CAST(SUM(billsec) AS SIGNED) as billsec,
+          CAST(SUM(duration) AS SIGNED) as duration
+      FROM
+          ${this.cdrTable} AS cdr
+      WHERE
+          lastapp = 'Dial'
+          AND cdr.calldate BETWEEN ? AND ?
+          AND channel LIKE CONCAT('SIP/', src, '%')
+          AND linkedid = uniqueid
+          AND src REGEXP '^[0-9]+$'
+          AND dst REGEXP '^[0-9]+$'
+      GROUP BY
+          src
+    `;
+    return this.asteriskDbQueryStream(query, [startTime, endTime]);
+  }
+
+  /**
+   * Retrieves statistics for internal incoming calls within a specified time range.
+   *
+   * @param {Object} options - The options for retrieving the statistics.
+   * @param {string} options.startTime - The start time of the time range.
+   * @param {string} options.endTime - The end time of the time range.
+   * @returns {Promise<Array>} A promise that resolves to an array of statistics.
+   */
+  async dadosChamadasInternasRecebidas(options) {
+    const { startTime, endTime } = options;
+    const query = `
+      SELECT
+          'INTERNALIN' as type,
+          dst as extension,
+          CAST(COUNT(*) AS SIGNED) AS total_calls,
+          CAST(SUM(CASE WHEN disposition = 'ANSWERED' THEN 1 ELSE 0 END) AS SIGNED) AS total_answered_calls,
+          CAST(SUM(CASE WHEN disposition != 'ANSWERED' THEN 1 ELSE 0 END) AS SIGNED) AS total_no_answered_calls,
+          CAST(SUM(billsec) AS SIGNED) as billsec,
+          CAST(SUM(duration) AS SIGNED) as duration
+      FROM
+          ${this.cdrTable} AS cdr
+      WHERE
+          lastapp = 'Dial'
+          AND cdr.calldate BETWEEN ? AND ?
+          AND channel LIKE CONCAT('SIP/', src, '%')
+          AND linkedid = uniqueid
+          AND src REGEXP '^[0-9]+$'
+          AND dst REGEXP '^[0-9]+$'
+      GROUP BY
+          dst
+    `;
+    return this.asteriskDbQueryStream(query, [startTime, endTime]);
+  }
+}
+
+module.exports = Stats;

@@ -1,0 +1,128 @@
+## Proposta 03 — `AnsweredInQueueCall.php`: incluir chamadas do dialer atendidas
+
+### Contexto
+
+Query atual filtra:
+- `dcontext = 'ext-queues'` (inbound real, vinda de tronco)
+- JOIN externo com `dcontext LIKE 'from%'` (amplo)
+
+Chamadas do dialer entram via `dcontext = 'from-internal'` (canal Local). O filtro
+atual exclui — relatório "Atendidas em Fila" não mostra dialer.
+
+### Mudanças
+
+1. **Relaxar filtro de contexto da subquery interna**: aceitar `ext-queues` OU
+   linkedid pertencer a chamada do dialer (`src LIKE 'DISC\_%'` na linha-raiz).
+
+2. **Restringir JOIN externo** de `LIKE 'from%'` para `= 'from-queue-exten-internal'`.
+   Sem isso, com a inclusão de dialer, o JOIN duplica linhas (uma para `from-internal`,
+   outra para `from-queue-exten-internal` — vide simulação anterior).
+
+3. **LEFT JOIN com `encaminhamento-local`** para recuperar o **número real discado**
+   (em chamadas do dialer, `r.src` na linha do agente é `DISC_<id>`, não o número).
+
+### Diff
+
+```diff
+--- a/ez-call-api/App/Model/Call/AnsweredInQueueCall.php
++++ b/ez-call-api/App/Model/Call/AnsweredInQueueCall.php
+@@ -11,12 +11,15 @@ class AnsweredInQueueCall extends ExtendedAsteriskCall
+   //mapeando os campos
+   public static $defaultFields = [
+     'type' => "'ANSWEREDINQUEUE' as type",
+     'uniqueid' => 'r.uniqueid',
+     'linkedid' => 'r.linkedid',
+     'queue_id' => 'f.queue_id',
+     'calldate' => 'f.start_time as calldate',
+     'src' => 'r.dst as src',
+-    'dst' => 'r.src as dst',
++    // Em chamadas do dialer, r.src na linha-agente é 'DISC_<id>'. Recupera-se o
++    // número real do destinatário a partir da perna `encaminhamento-local`
++    // (via LEFT JOIN abaixo). Para inbound real, e.real_dst é NULL e cai em r.src.
++    'dst' => 'COALESCE(e.real_dst, r.src) as dst',
+     'extension' => 'r.dst as extension',
+     'answered' => "'1' as answered",
+     'disposition' => "'ANSWERED' as disposition",
+@@ -60,28 +63,46 @@ class AnsweredInQueueCall extends ExtendedAsteriskCall
+     // Primeira subconsulta usando Eloquent Model
+     $chamadasAtendidasFila = $model::select([
+       'linkedid',
+       DB::raw('dst AS queue_id'),
+       DB::raw('MIN(calldate) AS start_time'),
+       DB::raw('MAX(calldate) AS end_time'),
+       DB::raw('TIMESTAMPDIFF(SECOND, MIN(calldate), MAX(calldate)) AS total_call_time'),
+       DB::raw('MAX(CASE WHEN disposition = \'ANSWERED\' THEN duration ELSE 0 END) AS duration'),
+     ])
+       ->whereColumn('uniqueid', 'linkedid')
+       //!IMPORTANT: COLLATE utf8mb4_unicode_ci é necessário para evitar o erro 1055
+       ->whereRaw('lastapp COLLATE utf8mb4_unicode_ci = \'Queue\'')
+-      ->whereRaw('dcontext COLLATE utf8mb4_unicode_ci = \'ext-queues\'')
++      // INCLUI chamadas do dialer: ext-queues (inbound real) OU linhas com
++      // src começando com DISC_ (convenção do ez-call-dialer)
++      ->whereRaw(
++        '(dcontext COLLATE utf8mb4_unicode_ci = \'ext-queues\' ' .
++        'OR src LIKE \'DISC\\_%\')'
++      )
+       ->whereBetween('calldate', [$datetime_start, $datetime_end])
+       ->groupBy('linkedid', 'dst');
+
+-    // Consulta final usando o modelo CdrLog
++    // Subconsulta para recuperar o número real discado pelo dialer
++    // (linha `encaminhamento-local` tem dst = número externo).
++    $encaminhamento = $model::select([
++        'linkedid',
++        DB::raw('MAX(dst) AS real_dst'),
++      ])
++      ->where('dcontext', 'encaminhamento-local')
++      ->whereBetween('calldate', [$datetime_start, $datetime_end])
++      ->groupBy('linkedid');
++
++    // Consulta final usando o modelo CdrLog
+     return $model::from(DB::raw("({$chamadasAtendidasFila->toSql()}) as f"))
+       ->mergeBindings($chamadasAtendidasFila->getQuery())
+       ->join('cdr_logs as r', 'f.linkedid', '=', 'r.linkedid')
+-      ->where('r.dcontext', 'LIKE', 'from%')
++      // RESTRINGE JOIN: antes era 'from%' (amplo). Com a inclusão de dialer,
++      // 'from%' casava tanto from-internal quanto from-queue-exten-internal,
++      // gerando 2 linhas por chamada. Agora pega só a linha exata onde o
++      // agente atendeu — funciona para inbound real E dialer.
++      ->where('r.dcontext', 'from-queue-exten-internal')
+       ->where('r.disposition', 'ANSWERED')
+       ->whereBetween('r.calldate', [$datetime_start, $datetime_end])
++      ->leftJoinSub($encaminhamento, 'e', function ($join) {
++        $join->on('e.linkedid', '=', 'f.linkedid');
++      })
+       ->select($wrapFields)
+-      ->groupBy('f.linkedid', 'f.queue_id', 'f.start_time', 'r.src', 'r.dst', 'r.dst')
++      ->groupBy('f.linkedid', 'f.queue_id', 'f.start_time', 'r.src', 'r.dst', 'e.real_dst')
+       ->orderBy('start_time');
+   }
+ }
+```
+
+### Validação empírica (já feita)
+
+Rodada de teste com 5 linkedids do dialer + 1 inbound real produz:
+
+| linkedid | tipo | extension | dst (recuperado) |
+|---|---|---|---|
+| 1779740976.34996 | dialer | 8888 | 34991922846 |
+| 1779798401.35053 | dialer | 8888 | 34991922846 |
+| 1779798543.35150 | dialer | 8888 | 34991922846 |
+| 1779799055.35215 | inbound | 6666 | 34991922846 |
+
+Schema unificado. Sem duplicação. `dst` semanticamente correto em ambos os casos.
+
+### Risco
+
+- **Médio**. JOIN restrito a `from-queue-exten-internal` foi validado contra
+  inbound real (que também tem essa perna) — funciona, mas é uma mudança no
+  contrato da query.
+- LEFT JOIN com sub-grupo adiciona uma derived table. EXPLAIN mostrou uso de
+  índices em `link`/`linkseq`/`calldate` — sem regressão.
+- `leftJoinSub` requer Laravel/Eloquent 5.6+. Confirmar versão antes.
+
+### Dependências
+
+- **Requer proposta 01 aplicada primeiro** (trigger sem filtro DISC). Sem isso,
+  chamadas DISC_* não chegam em cdr_logs e o filtro `src LIKE 'DISC\_%'` não casa.

@@ -1,0 +1,378 @@
+/**
+ * Queues API Service
+ *
+ * Listagem de filas, membros, relatório SLA e **dashboard canônico**
+ * (`getDashboardCanonical()`) consumido pela view `views/Queues.tsx`.
+ *
+ * Backend: `/dashboards/queue/` retorna 3 maps timestamp-first:
+ *  - `call_distribution`  — answered/abandoned/total por bucket
+ *  - `average_queue_time` — TMA (avg_billsec), TME (avg_hold), total
+ *  - `abandonment_rate`   — taxa de abandono já calculada por fila
+ *
+ * @module lib/api/queues
+ */
+
+import { ApiService, withPresentation } from "./base";
+import type {
+  Queue,
+  QueueMember,
+  SlaReport,
+  SlaTimeseriesBucket,
+  SlaTimeseriesResponse,
+  QueueOption,
+} from "@/types/queues";
+import type { ApiListResponse } from "@/types/common";
+import type { TemporalPoint } from "@/lib/dashboard-shape";
+import { mockQueueNames } from "./mocks/dashboards";
+
+// ─── Tipos canônicos do dashboard ──────────────────────────────────────────
+
+/** Bucket de distribuição de chamadas por fila. */
+interface CallDistributionBucket {
+  answered: number;
+  abandoned: number;
+  total: number;
+}
+
+/** Bucket de tempos médios por fila. */
+interface AvgQueueTimeBucket {
+  avg_billsec_time: number;
+  avg_hold_time: number;
+  avg_total_time: number;
+  total_calls: number;
+}
+
+/** Bucket de taxa de abandono por fila. */
+interface AbandonmentRateBucket {
+  abandonment_rate: number;
+  total_abandoned: number;
+}
+
+/** Linha agregada por fila para o card + tabela de performance. */
+export interface QueueRow {
+  id: string;
+  name: string;
+  total: number;
+  answered: number;
+  abandoned: number;
+  abandonmentRate: number;
+  avgHoldSeconds: number;
+  avgBillsecSeconds: number;
+  /** Sparkline de `total` por timestamp. */
+  sparkline: number[];
+}
+
+/** Shape canônico exposto pela view de Filas. */
+export interface QueuesCanonical {
+  /** Série temporal consolidada (todas as filas) — 3 séries. */
+  timeseries: TemporalPoint[];
+  /** Totais agregados das últimas 24h. */
+  totals: {
+    total: number;
+    answered: number;
+    abandoned: number;
+    abandonmentRate: number; // 0-100
+    avgHoldSeconds: number;
+    avgBillsecSeconds: number;
+  };
+  /** Filas com atividade, ordenadas por `total` desc. */
+  queues: QueueRow[];
+}
+
+// ─── Shape do payload bruto ────────────────────────────────────────────────
+
+interface QueuesRawShape {
+  call_distribution?: Record<string, Record<string, CallDistributionBucket>>;
+  average_queue_time?: Record<string, Record<string, AvgQueueTimeBucket>>;
+  abandonment_rate?: Record<string, Record<string, AbandonmentRateBucket>>;
+}
+
+class QueuesApiService extends ApiService {
+  async list(params: string) {
+    const fullPath = `/queues/?${params}`;
+    return withPresentation<ApiListResponse<Queue>>(
+      () => this.get<ApiListResponse<Queue>>(fullPath),
+      fullPath,
+      "get",
+    );
+  }
+
+  /** GET /queues/show/{ext}/ — devolve queues_config + members + settings flat. */
+  async getQueue(extension: string) {
+    const fullPath = `/queues/show/${extension}/`;
+    return withPresentation<Queue>(
+      () => this.get<Queue>(fullPath),
+      fullPath,
+      "get",
+    );
+  }
+
+  async getMembers(extension: string) {
+    const fullPath = `/queues/${extension}/members/`;
+    return withPresentation<QueueMember[]>(
+      () => this.get<QueueMember[]>(fullPath),
+      fullPath,
+      "get",
+    );
+  }
+
+  /**
+   * Substitui toda a lista de membros da fila (bulk PUT). Espelha
+   * `case 'altera'` do legado v1 — atômico no DB + AMI QueueReload.
+   */
+  async replaceMembers(queueExtension: string, extensions: string[]) {
+    const fullPath = `/queues/${queueExtension}/members/`;
+    type R = { message: string; count: number };
+    return withPresentation<R>(
+      () => this.put<R>(fullPath, { extensions }),
+      fullPath,
+      "put",
+      { extensions },
+    );
+  }
+
+  /**
+   * Adiciona um ramal à fila. Idempotente: se já é membro, devolve 200
+   * com `already_member: true` em vez de erro.
+   */
+  async addMember(queueExtension: string, extension: string) {
+    const fullPath = `/queues/${queueExtension}/members/`;
+    type R = { message: string; extension: string; already_member?: boolean };
+    return withPresentation<R>(
+      () => this.post<R>(fullPath, { extension }),
+      fullPath,
+      "post",
+      { extension },
+    );
+  }
+
+  /** Remove um ramal da fila. 404 se não era membro. */
+  async removeMember(queueExtension: string, extension: string) {
+    const fullPath = `/queues/${queueExtension}/members/${extension}`;
+    type R = { message: string; extension: string };
+    return withPresentation<R>(
+      () => this.delete<R>(fullPath),
+      fullPath,
+      "delete",
+    );
+  }
+
+  async listSla(params: string) {
+    const fullPath = `/queues/reports/historic/sla/?${params}`;
+    return withPresentation<ApiListResponse<SlaReport>>(
+      () => this.get<ApiListResponse<SlaReport>>(fullPath),
+      fullPath,
+      "get",
+    );
+  }
+
+  /** Série temporal de SLA de UMA fila no range. Sem paginação. */
+  async slaTimeseries(input: {
+    queueId: string;
+    startDate: string;
+    endDate: string;
+    bucket?: SlaTimeseriesBucket;
+  }) {
+    const search = new URLSearchParams({
+      queue_id: input.queueId,
+      start_date: input.startDate,
+      end_date: input.endDate,
+    });
+    if (input.bucket) search.set("bucket", input.bucket);
+    const fullPath = `/queues/reports/historic/sla/timeseries/?${search.toString()}`;
+    // withPresentation: em modo apresentação delega ao handler
+    // `handleSlaTimeseriesGet`; em prod cai no fetch real.
+    return withPresentation<SlaTimeseriesResponse>(
+      () => this.get<SlaTimeseriesResponse>(fullPath),
+      fullPath,
+      "get",
+    );
+  }
+
+  async listOptions() {
+    return this.get<QueueOption[]>("/queues/list/");
+  }
+
+  /** Cria fila. Body com 6 campos essenciais + 5 avançados opcionais. */
+  async createQueue(data: object) {
+    const fullPath = "/queues/";
+    type R = { message: string; extension: string };
+    return withPresentation<R>(
+      () => this.post<R>(fullPath, data),
+      fullPath,
+      "post",
+      data,
+    );
+  }
+
+  /** Edita fila. `extension` não pode mudar (vai pela URL, não pelo body). */
+  async updateQueue(extension: string, data: object) {
+    const fullPath = `/queues/${extension}`;
+    type R = { message: string; extension: string };
+    return withPresentation<R>(
+      () => this.put<R>(fullPath, data),
+      fullPath,
+      "put",
+      data,
+    );
+  }
+
+  /** Deleta fila em cascata (members + details + config). */
+  async deleteQueue(extension: string) {
+    const fullPath = `/queues/${extension}`;
+    type R = { message: string; extension: string; members_removed: number };
+    return withPresentation<R>(
+      () => this.delete<R>(fullPath),
+      fullPath,
+      "delete",
+    );
+  }
+
+  /**
+   * Dashboard canônico de Filas.
+   *
+   * Janela: 24h rolling em buckets de 10min. Pivota o shape
+   * `timestamp-first` do backend para agregar por fila + computar série
+   * temporal consolidada. Os tempos médios (TMA/TME) são **weighted
+   * averages** ponderados por `total_calls` de cada bucket.
+   */
+  async getDashboardCanonical() {
+    const raw = await this.fetchQueuesRaw();
+    if (raw.error || !raw.data) return { error: raw.error, data: undefined };
+
+    const data = raw.data;
+    const distribution = data.call_distribution ?? {};
+    const avgTime = data.average_queue_time ?? {};
+
+    // ─── Série temporal: soma cross-queues por timestamp ───
+    const timeseries: TemporalPoint[] = Object.entries(distribution)
+      .map(([timestamp, queueMap]) => {
+        let answered = 0;
+        let abandoned = 0;
+        for (const bucket of Object.values(queueMap)) {
+          answered += bucket.answered;
+          abandoned += bucket.abandoned;
+        }
+        return {
+          timestamp,
+          total: answered + abandoned,
+          // Mapeamento semântico para TemporalCallChart com seriesLabels:
+          // `recebidas` = atendidas, `originadas` = abandonadas.
+          recebidas: answered,
+          originadas: abandoned,
+        };
+      })
+      .sort((a, b) => a.timestamp.localeCompare(b.timestamp));
+
+    // ─── Agregação por fila ───
+    const byQueue = new Map<
+      string,
+      {
+        total: number;
+        answered: number;
+        abandoned: number;
+        weightedHold: number;
+        weightedBillsec: number;
+        weightSum: number;
+        sparkSeries: Array<{ ts: string; total: number }>;
+      }
+    >();
+
+    for (const [ts, queueMap] of Object.entries(distribution)) {
+      for (const [qid, bucket] of Object.entries(queueMap)) {
+        const acc = byQueue.get(qid) ?? {
+          total: 0,
+          answered: 0,
+          abandoned: 0,
+          weightedHold: 0,
+          weightedBillsec: 0,
+          weightSum: 0,
+          sparkSeries: [],
+        };
+        acc.total += bucket.total;
+        acc.answered += bucket.answered;
+        acc.abandoned += bucket.abandoned;
+
+        const timeBucket = avgTime[ts]?.[qid];
+        if (timeBucket && timeBucket.total_calls > 0) {
+          acc.weightedHold += timeBucket.avg_hold_time * timeBucket.total_calls;
+          acc.weightedBillsec +=
+            timeBucket.avg_billsec_time * timeBucket.total_calls;
+          acc.weightSum += timeBucket.total_calls;
+        }
+
+        acc.sparkSeries.push({ ts, total: bucket.total });
+        byQueue.set(qid, acc);
+      }
+    }
+
+    const queues: QueueRow[] = Array.from(byQueue.entries())
+      .map(([id, acc]) => {
+        const abandonmentRate =
+          acc.total > 0 ? (acc.abandoned / acc.total) * 100 : 0;
+        const avgHoldSeconds =
+          acc.weightSum > 0 ? acc.weightedHold / acc.weightSum : 0;
+        const avgBillsecSeconds =
+          acc.weightSum > 0 ? acc.weightedBillsec / acc.weightSum : 0;
+        const sparkline = acc.sparkSeries
+          .sort((a, b) => a.ts.localeCompare(b.ts))
+          .map((p) => p.total);
+
+        return {
+          id,
+          name: mockQueueNames[id] ?? `Fila ${id}`,
+          total: acc.total,
+          answered: acc.answered,
+          abandoned: acc.abandoned,
+          abandonmentRate,
+          avgHoldSeconds,
+          avgBillsecSeconds,
+          sparkline,
+        };
+      })
+      .filter((q) => q.total > 0)
+      .sort((a, b) => b.total - a.total);
+
+    // ─── Totais (weighted averages globais) ───
+    let totalCalls = 0;
+    let totalAnswered = 0;
+    let totalAbandoned = 0;
+    let globalWeightedHold = 0;
+    let globalWeightedBillsec = 0;
+    let globalWeight = 0;
+
+    for (const q of queues) {
+      totalCalls += q.total;
+      totalAnswered += q.answered;
+      totalAbandoned += q.abandoned;
+      globalWeightedHold += q.avgHoldSeconds * q.total;
+      globalWeightedBillsec += q.avgBillsecSeconds * q.total;
+      globalWeight += q.total;
+    }
+
+    const totals = {
+      total: totalCalls,
+      answered: totalAnswered,
+      abandoned: totalAbandoned,
+      abandonmentRate:
+        totalCalls > 0 ? (totalAbandoned / totalCalls) * 100 : 0,
+      avgHoldSeconds: globalWeight > 0 ? globalWeightedHold / globalWeight : 0,
+      avgBillsecSeconds:
+        globalWeight > 0 ? globalWeightedBillsec / globalWeight : 0,
+    };
+
+    return {
+      data: { timeseries, totals, queues } satisfies QueuesCanonical,
+    };
+  }
+
+  private async fetchQueuesRaw() {
+    return withPresentation<QueuesRawShape>(
+      () => this.get<QueuesRawShape>("/dashboards/queue/"),
+      "/dashboards/queue/",
+      "get",
+    );
+  }
+}
+
+export const queuesApi = new QueuesApiService();

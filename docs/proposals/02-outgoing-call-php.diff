@@ -1,0 +1,83 @@
+## Proposta 02 — `OutgoingCall.php`: remover filtro DISC histórico + excluir chamadas do dialer
+
+### Contexto
+
+O `WHERE src NOT LIKE 'DISC%'` em `OutgoingCall::buildQuery` era um filtro **defensivo**
+contra o canal técnico `DISCARD` do Asterisk e contra um discador antigo (memória
+[reference_outgoing_query_canonical] documenta como "descarta canais Local/DISCARD").
+Hoje:
+
+- O DISCARD não existe mais no Asterisk em uso.
+- O discador antigo foi descontinuado.
+- O discador NOVO (`ez-call-dialer`) usa `DISC_<campaign_id>` como marcador no `src`
+  da linha-raiz, mas a perna `encaminhamento-local` tem `src=<ramal_agente>` —
+  ou seja, **o filtro `NOT LIKE 'DISC%'` NÃO consegue excluir as pernas do dialer**
+  (vide testes empíricos com linkedids 1779740976.34996, 1779798401.35053, etc.).
+
+### Mudança
+
+Substituir o filtro "por src" pelo filtro "por linkedid pertencer a chamada do dialer"
+— mais robusto, captura todas as pernas em vez de só as marcadas.
+
+### Diff
+
+```diff
+--- a/ez-call-api/App/Model/Call/OutgoingCall.php
++++ b/ez-call-api/App/Model/Call/OutgoingCall.php
+@@ -14,7 +14,7 @@
+  * Invariantes que NÃO podem mudar sem re-homologar:
+  *   1. Dedup por (linkedid, src, dst): uma linha por chamada lógica, não por perna do dial.
+  *   2. JOIN asterisk.devices com COLLATE utf8mb4_unicode_ci no lado direito (cdr_logs é general_ci).
+- *   3. WHERE src NOT LIKE 'DISC%' (descarta canais Local/DISCARD do Asterisk).
++ *   3. WHERE linkedid NOT IN (... src LIKE 'DISC\_%' ...) — exclui chamadas do discador novo
++ *      (todas as pernas, não só linha-raiz). Filtro `NOT LIKE 'DISC%'` em src foi REMOVIDO:
++ *      era resíduo histórico de discador antigo + DISCARD do Asterisk, ambos descontinuados.
+  *   4. LENGTH(src) = LENGTH(Device.id) (src é ramal interno, mesmo tamanho do device).
+  *   5. LENGTH(dst) > LENGTH(Device.id) (dst é número externo, mais longo que ramal).
+@@ -88,12 +88,16 @@
+     return $model::select($wrapFields)
+       ->join('asterisk.devices AS Device', DB::raw('Device.id COLLATE utf8mb4_unicode_ci'), '=', DB::raw('src'))
+       ->whereBetween('calldate', [$datetime_start, $datetime_end])
+       ->where('dcontext', 'like', 'encaminhamento-%')
+-      ->whereRaw("src NOT LIKE 'DISC%'")
++      // FILTRO DO DIALER NOVO: exclui linkedids cuja linha-raiz tem src começando com
++      // DISC_ (convenção do ez-call-dialer). Captura TODAS as pernas — incluindo a
++      // perna `encaminhamento-local` com src=<ramal_agente> que de outro modo apareceria
++      // como "outgoing do agente" no relatório.
++      ->whereRaw("linkedid NOT IN (SELECT linkedid FROM cdr_logs WHERE src LIKE 'DISC\\_%')")
+       ->whereRaw('LENGTH(src) = LENGTH(Device.id)')
+       ->whereRaw('LENGTH(dst) > LENGTH(Device.id)')
+       ->groupBy('linkedid', 'src', 'dst')
+       ->orderByRaw('MIN(calldate)');
+   }
+ }
+```
+
+### Validação pós-aplicação
+
+```sql
+-- Antes: chamadas do dialer aparecem como outgoing do agente
+SELECT COUNT(*) FROM (
+  -- query do OutgoingCall original
+) WHERE src IN ('8888', '6666');  -- ramais do dialer
+
+-- Depois: zero chamadas com linkedids do dialer aparecem
+SELECT COUNT(*) FROM (
+  -- query do OutgoingCall novo
+) WHERE linkedid IN (SELECT linkedid FROM cdr_logs WHERE src LIKE 'DISC\\_%');
+-- esperado: 0
+```
+
+### Risco
+
+- **Baixo**: a sub-query usa índice `idx_cdr_logs_linkedid_src_lastapp_disposition_calldate`
+  para resolução do `linkedid + src LIKE`.
+- Em produção com milhões de rows em `cdr_logs`, a sub-query pode crescer linearmente
+  com o número de chamadas do dialer. Monitorar latência da query do relatório.
+
+### Dependências
+
+- Espelhamento **PENDENTE** em:
+  - `ez-call-report-generate/src/controllers/CallController.js::getOutgoingCalls`
+  - `ez-call-stats/src/Stats.js::dadosChamadasOriginadasPorRamal`
+  - Vide memória [divida_tecnica_dialer_espelhamento]
